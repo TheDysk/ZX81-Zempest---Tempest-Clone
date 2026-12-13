@@ -1,11 +1,17 @@
 # ZEMPEST
 
+![Zempest title screen with Chroma81 colour](screenshots/title_chroma81.png)
+
 A vector tube shooter for the Sinclair ZX81, written entirely in Z80 machine code.
 It uses WRX true hi-res graphics (256 × 192) and Chroma81 colour when one is present.
 
 The BASIC listing is: line 1 `REM` (the machine code), line 2 `REM (C) 2026 SIMON ROUND - THEDYSK AT GMAIL.COM`, line 10 `RAND USR 16514`.
 
-`zempest.p` is the game (4.9 KB). Load it like any other `.P` file and it runs by itself.
+`zempest.p` is the game (about 6.7 KB). Load it like any other `.P` file and it runs by itself.
+
+| Level 1 (Chroma81) | Level 2 (mono) |
+|---|---|
+| ![Level 1 in colour](screenshots/level01_chroma81.png) | ![Level 2 in mono](screenshots/level01_mono.png) |
 
 ## Requirements
 
@@ -27,7 +33,6 @@ The BASIC listing is: line 1 `REM` (the machine code), line 2 `REM (C) 2026 SIMO
 |---|---|
 | **Z** | Rotate left along the rim |
 | **X** | Rotate right along the rim |
-| **SPACE** | Fire |
 
 Each tap moves exactly one lane. Holding a key moves one lane, pauses, then repeats.
 How fast it repeats is set on the settings screen.
