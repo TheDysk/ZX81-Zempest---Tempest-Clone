@@ -162,7 +162,7 @@ Debug defines:
 
 ## Testing status
 
-All testing was done in the ZEsarUX emulator, with and without Chroma81. The game
+All testing was done in both the ZEsarUX and EightyOne emulators, with and without Chroma81. The game
 has not been run on real hardware.
 
 - The horizontal centring delay (`HDELAY` plus two NOPs in `wrx.inc`) was tuned in
