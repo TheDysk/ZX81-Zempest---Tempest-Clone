@@ -27,6 +27,7 @@ The BASIC listing is: line 1 `REM` (the machine code), line 2 `REM (C) 2026 SIMO
 |---|---|
 | **Z** | Rotate left along the rim |
 | **X** | Rotate right along the rim |
+| SPACE | Fire |
 
 Each tap moves exactly one lane. Holding a key moves one lane, pauses, then repeats.
 How fast it repeats is set on the settings screen.
