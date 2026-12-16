@@ -117,6 +117,10 @@ to the title. Settings stay in place until the game is reloaded.
 
 ## Technical notes
 
+For a full walk-through of the code, see **[SOURCE_GUIDE.md](SOURCE_GUIDE.md)**:
+the display, memory map, game flow, data formats and an index of every routine.
+Every routine in the source has its own header comment.
+
 **WRX display driver (`wrx.inc`).** The ROM's NMI chain hands control to the driver
 at the start of the picture. The driver then draws 176 lines of exactly 207
 T-states each, setting `I` and `R` so that the RAM supplies the bitmap bytes. After

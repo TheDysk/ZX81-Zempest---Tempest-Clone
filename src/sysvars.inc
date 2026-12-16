@@ -1,6 +1,21 @@
-; ZX81 system variables for a .P file ($4009-$407C), followed by the
-; header of BASIC line 1 (a REM statement that holds the machine code).
-; Labels dfile, vars, last, line2, line1end come from ptail.inc
+; ===========================================================================
+;  SYSVARS.INC - the start of the .P file.
+;  Part of ZEMPEST.  (C) 2026 SIMON ROUND.  MIT licence.
+;
+;  A .P file is a copy of memory from $4009 to the end of the BASIC
+;  variables. It starts with the ZX81 system variables ($4009-$407C), then
+;  the BASIC program. Key values here:
+;    D_FILE    a collapsed display file (the game never uses it)
+;    NXTLIN    line 10, so the program runs itself after loading
+;    FRAMES    $FFFF: counts down every frame; the game times itself by it
+;    CDFLAG    $40: SLOW mode, so the ROM keeps the display (NMI) running
+;    MARGIN    55 lines (50 Hz); the game sets it again from the settings
+;  The printer buffer and calculator memory ($403C-$407C) are not used by
+;  the game, so they hold four of its tables (an ASSERT checks they fit).
+;  Then comes the header of BASIC line 1, a REM that holds the machine code
+;  from $4082 (16514). Labels dfile, vars, last, line2 and line1end are
+;  defined in ptail.inc.
+; ===========================================================================
 VERSN   DB 0
 E_PPC   DW 2
 D_FILE  DW dfile
@@ -35,9 +50,14 @@ CDFLAG  DB $40
 ; 65 bytes) are not used by the game, so they hold some of its tables.
 PRBUFF
 MEMBOT  EQU $405D
+; LANEPT: for each across position 0-8: base point, target point, shift
+; (points: 0 = left edge, 1 = lane centre, 2 = right edge)
 FTAB:   DB 0,0,0, 0,1,2, 0,1,1, 1,0,2, 1,1,0, 1,2,2, 1,2,1, 2,1,2, 2,2,0
+; settings 1-8: lowest and highest value (the ninth pair is no longer used)
 SETLIM: DB 0,4, 0,2, 1,9, 0,15, 0,3, 0,2, 0,14, 0,1, 0,1
+; points (BCD) for enemy types 1-6
 SCORETAB: DW $0150,$0100,$0000,$0050,$0250,$0200
+; pixel mask for x AND 7
 MASKTAB: DB $80,$40,$20,$10,$08,$04,$02,$01
         ASSERT $ == $407D
 ; ---- BASIC line 1: REM <machine code> ----

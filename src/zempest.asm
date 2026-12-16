@@ -1,21 +1,65 @@
 ; ===========================================================================
-;  ZEMPEST - a vector tube shooter for the Sinclair ZX81
-;  (C) 2026 SIMON ROUND - THEDYSK AT GMAIL.COM
-;  WRX 256x192 hi-res, optional Chroma81 colour.  16K RAM.
-;  Assemble with sjasmplus:  sjasmplus zempest.asm   ->  zempest.p
+;  ZEMPEST - an original vector tube shooter for the Sinclair ZX81
+;  (C) 2026 SIMON ROUND - THEDYSK AT GMAIL.COM          MIT licence
 ;
-;  Controls:  Z = rotate left   X = rotate right   SPACE (or ENTER) = fire
+;  WRX 256x176 hi-res, optional Chroma81 colour, 16K RAM, no sound.
+;  Assemble with sjasmplus:   sjasmplus zempest.asm   ->  zempest.p
+;  Debug builds: -DSTARTLV=n (start web n+1), -DTESTLANE (enemies spawn in
+;  the claw's lane), -DTICKS (count updates), -DOUTNAME='"x.p"'.
 ;
-;  Register rules while the WRX display runs:
-;    IX belongs to the display driver, IY must stay $4000, AF' is used by
-;    the ROM NMI line counter.  None of them are touched here.
+;  FILES
+;    zempest.asm  this file: the game
+;    wrx.inc      WRX display driver, Chroma81 colour, memory layout above code
+;    sysvars.inc  ZX81 system variables + small tables in the printer buffer
+;    ptail.inc    BASIC lines 2 and 10, display file, variables, end of file
+;    shapes.inc   16 webs + perspective table   (from gen_shapes.py)
+;    font.inc     vector stroke font             (from gen_font.py)
+;    text.inc     instruction pages + dictionary (from gen_text.py)
+;
+;  CONTENTS (sections of this file, in order)
+;    constants and record layouts
+;    MAIN / TITLE / NEWGAME / GAMELOOP / GAMEOVER   - game flow
+;    INSTRUCTIONS, SETTINGS                          - front-end screens
+;    LEVEL SET-UP     difficulty, web shape and perspective table
+;    GEOMETRY         points on the web, object scripts, the web itself
+;    LINE DRAWING     Bresenham lines, pixel addresses, CLS
+;    TEXT             vector font printing, numbers
+;    HUD              score line, scoring, extra lives
+;    INPUT            keys, demo player, claw movement, firing
+;    OBJECTS          shots, enemies, spawning, drawing, collisions, zapper,
+;                     spines, pause, demo
+;    OBJECT COLOURS   Chroma81 colour boxes
+;    EFFECTS          explosion, the dive
+;    TIMING, RANDOM   frame waits, random numbers, band colours
+;    DATA             scripts, tables, strings, settings, variables
+;
+;  COORDINATES
+;    Screen x 0-255, y 0-175 (rows 0-9 are the score line). A lane is the
+;    strip between rim points i and i+1 (16 lanes, 17 points). Depth runs
+;    from 0 at the rim to 255 at the far end; the drawing depth step is
+;    depth/8 (0-31), and the far end itself is step 32. Positions across a
+;    lane are in eighths: 0 = left edge, 4 = centre, 8 = right edge.
+;
+;  RULES (the WRX display runs inside the ROM's NMI handler)
+;    IX belongs to the display driver (HR / HRNEXT); never use it.
+;    IY must stay $4000 (ROM system variables).
+;    AF' is the ROM's NMI line counter; never use EX AF,AF'.
+;    No HALT, and never read port $FE: read keys from LAST_K.
+;    Lines must stay above row SCRH, or the line buffers get overwritten.
+;    GETKEYS and KEYCODE change BC and HL.
 ; ===========================================================================
         DEVICE NOSLOT64K
         ORG $4009
         INCLUDE "sysvars.inc"
 
+; ---------------------------------------------------------------------------
+; START - Entry point at $4082 (RAND USR 16514). Jumps over the include files
+;   and data to MAIN.
+;   Uses: AF
+; ---------------------------------------------------------------------------
 START:  JP MAIN
 
+; ---- constants -------------------------------------------------------------
 K_S     EQU 9                   ; KEYCODE values (row*8 + column)
 K_1     EQU 24
 K_6     EQU 36
@@ -25,29 +69,37 @@ K_I     EQU 42
 K_SPC   EQU 56
 DEMOLEN EQU 2250                ; demo length in frames (45 s at 50 Hz)
 MAXE    EQU 8                   ; enemy slots
-ESIZE   EQU 10
+ESIZE   EQU 10                  ; bytes per enemy record
 MAXS    EQU 6                   ; player shot slots
-SSIZE   EQU 5
+SSIZE   EQU 5                   ; bytes per shot record
 BSSSIZE EQU MAXE*ESIZE+MAXS*SSIZE+36+10+8+16+16   ; work areas at the top of RAM
 
-; enemy record (copied to CBUF while processed)
-CE_TYPE  EQU CBUF+0             ; 0 free, 1 flipper, 2 tanker, 3 enemy bullet
-CE_LANE  EQU CBUF+1
-CE_ZF    EQU CBUF+2             ; depth fraction
-CE_Z     EQU CBUF+3             ; depth 0 = rim, 255 = far end
-CE_TIM   EQU CBUF+4
-CE_DTYPE EQU CBUF+5             ; what is currently drawn (type, lane, depth)
-CE_DLANE EQU CBUF+6
-CE_DD    EQU CBUF+7
-CE_FLIP  EQU CBUF+8             ; flipper flip phase / other per-type state
-CE_DFLIP EQU CBUF+9             ; drawn flip phase
-; player shot record
-CS_ACT   EQU CBUF+0
-CS_LANE  EQU CBUF+1
-CS_Z     EQU CBUF+2
-CS_DD    EQU CBUF+3             ; drawn depth index, $FF = not drawn
-CS_DLANE EQU CBUF+4
+; ---- enemy record (10 bytes; FOREACH copies it to CBUF while processed) -----
+CE_TYPE  EQU CBUF+0             ; 0 free, 1 bowtie, 2 carrier, 3 bullet,
+                                ; 4 driller, 5 roller, 6 sparker
+CE_LANE  EQU CBUF+1             ; lane 0-15
+CE_ZF    EQU CBUF+2             ; depth fraction  } CE_ZF/CE_Z read together as
+CE_Z     EQU CBUF+3             ; depth 0 = rim, 255 = far end } an 8.8 word
+CE_TIM   EQU CBUF+4             ; timer: flip/crawl/roll/spark; driller: target depth
+CE_DTYPE EQU CBUF+5             ; look drawn now (0 = nothing; 7 = sparking sparker)
+CE_DLANE EQU CBUF+6             ; lane drawn now
+CE_DD    EQU CBUF+7             ; depth step drawn now
+CE_FLIP  EQU CBUF+8             ; bowtie: flip phase 1-2, bit 7 = leftwards
+                                ; driller: 1 = backing away; roller: +1/$FF
+                                ; direction; sparker: 1 = sparking
+CE_DFLIP EQU CBUF+9             ; flip phase drawn now
+; ---- player shot record (5 bytes) -------------------------------------------
+CS_ACT   EQU CBUF+0             ; 1 = in flight
+CS_LANE  EQU CBUF+1             ; lane
+CS_Z     EQU CBUF+2             ; depth 0-255 (moves away from the rim)
+CS_DD    EQU CBUF+3             ; depth step drawn now, $FF = not drawn
+CS_DLANE EQU CBUF+4             ; lane drawn now
 
+; ---------------------------------------------------------------------------
+; MAIN - One-time start-up: sets the stack, builds the WRX line buffers and
+;   detects the Chroma81 (WRXINIT), applies the default settings, clears
+;   the bitmap and switches the display to hi-res. Falls into TITLE.
+;   Uses: all (never returns)
 ; ---------------------------------------------------------------------------
 MAIN:   LD SP,$7FFE
         CALL WRXINIT
@@ -58,7 +110,17 @@ MAIN:   LD SP,$7FFE
         LD (HISCORE),HL
         LD (HISCORE+1),HL
 
-; ======================= TITLE SCREEN =======================
+; ===========================================================================
+;  GAME FLOW: title, new game, level start, main loop, death, game over
+; ===========================================================================
+
+; ---------------------------------------------------------------------------
+; TITLE - Title screen. Draws the bold vector title, menu lines, high score,
+;   display mode and copyright, then loops: blinks PRESS SPACE TO PLAY,
+;   starts a game on fire, opens settings on S or instructions on I, and
+;   after about 20 seconds idle (IDLE) starts the attract-mode demo.
+;   Uses: all (never returns)
+; ---------------------------------------------------------------------------
 TITLE:  XOR A
         LD (DEMO),A
         CALL CLS
@@ -151,9 +213,22 @@ TW2:    PUSH BC                 ; (GETKEYS and KEYCODE use BC)
         LD HL,S_PRESS
         CALL PRINT
         JR TW1
+
+; ---------------------------------------------------------------------------
+; TWGO - Fire was pressed on the title: drop the saved loop counter and
+;   start a new game.
+;   Uses: AF
+; ---------------------------------------------------------------------------
 TWGO:   POP BC
 
-; ======================= NEW GAME =======================
+
+; ---------------------------------------------------------------------------
+; NEWGAME - Start a game with the current settings: seeds the random number
+;   generator from FRAMES, sets the start web, lives, score and the
+;   first extra-life threshold. NG2 (shared with the demo) clears the
+;   web bonus. Falls into NEXTLEVEL.
+;   Uses: all
+; ---------------------------------------------------------------------------
 NEWGAME:
         LD HL,(FRAMES)
         LD A,H
@@ -180,10 +255,22 @@ NG2:    XOR A
         LD (BONUSB+1),A
         LD (BONUSB+2),A
 
+; ---------------------------------------------------------------------------
+; NEXTLEVEL - Set up the current LEVEL (shape, difficulty, colours) and show the
+;   LEVEL nn screen. Falls into RESTART.
+;   Uses: all
+; ---------------------------------------------------------------------------
 NEXTLEVEL:
         CALL SETUPLEVEL
         CALL LEVELINTRO
 
+; ---------------------------------------------------------------------------
+; RESTART - (Re)start play on the current web: clears the screen and colours,
+;   draws the web, empties the enemy and shot tables, puts the claw on
+;   the start lane, marks spines and the HUD for redrawing and resets
+;   the timers. Falls into GAMELOOP. Also used after losing a life.
+;   Uses: all
+; ---------------------------------------------------------------------------
 RESTART:
         CALL CLS
         LD A,(TUBECOL)
@@ -217,7 +304,17 @@ RS1:    LD (HL),A
         LD A,(FRAMES)
         LD (LASTF),A
 
-; ======================= MAIN GAME LOOP =======================
+
+; ---------------------------------------------------------------------------
+; GAMELOOP - Main game loop, one pass per game update (at least 2 frames):
+;     demo: any key or the DEMOT time ends the demo;
+;     else H pauses (PAUSE) and Q quits (GAMEOVER);
+;     INPUT, shots (UDS1), COLLIDE, enemies (UDE1), SPAWN, DRAWSPINES,
+;     DRAWCLAW, COLOURS, BONUSCHK, DRAWHUD;
+;     then death (DIED) or, when the web is empty, the dive (WARP),
+;     web bonus (LVB) and the next level (LVN).
+;   Uses: all
+; ---------------------------------------------------------------------------
 GAMELOOP:
         CALL WAITF
         IFDEF TICKS
@@ -314,7 +411,12 @@ LVN:    LD A,(LEVEL)
 LV1:    LD (LEVEL),A
         JP NEXTLEVEL
 
-; ---- player caught ----
+; ---------------------------------------------------------------------------
+; DIED - The claw was caught: explosion (BURST), enemies still on the web go
+;   back into the wave count, a life is lost (not in the demo), then
+;   RESTART or GAMEOVER.
+;   Uses: all
+; ---------------------------------------------------------------------------
 DIED:   XOR A
         LD (BDEPTH),A
         CALL BURST
@@ -341,7 +443,13 @@ DI3:    LD DE,ESIZE
         DEC (HL)
         JP NZ,RESTART
 
-; ======================= GAME OVER =======================
+
+; ---------------------------------------------------------------------------
+; GAMEOVER - Game over (also Q to quit). In the demo this just returns to the
+;   title. Otherwise shows GAME OVER and the score, records a new high
+;   score, waits 4 seconds and returns to TITLE.
+;   Uses: all
+; ---------------------------------------------------------------------------
 GAMEOVER:
         LD A,(DEMO)
         OR A
@@ -396,6 +504,14 @@ GO3:    CALL SETXOR
 ; ===========================================================================
 ;  INSTRUCTIONS  (I from the title; SPACE for the next page; I to return)
 ; ===========================================================================
+
+; ---------------------------------------------------------------------------
+; INSTR - Instructions screens (I on the title). Draws page IPAGE from PAGES
+;   (text.inc): heading at scale 3, body lines at scale 1 every 10
+;   pixels, footer with the page number. SPACE shows the next page
+;   (wrapping after 3), I returns to the title.
+;   Uses: all
+; ---------------------------------------------------------------------------
 INSTR:  XOR A
         LD (IPAGE),A
 IP0:    CALL CLS
@@ -472,6 +588,14 @@ IP4:    LD (IPAGE),A
 ; ===========================================================================
 ;  SETTINGS SCREEN  (S from the title screen; S again to return)
 ; ===========================================================================
+
+; ---------------------------------------------------------------------------
+; SETTINGS - Settings screen (S on the title). Lists settings 1-8 with their
+;   values; a new press of keys 1-8 steps that setting (NEXTSET) and
+;   redraws its value (DRAWVAL); S returns to the title. Key codes:
+;   1-5 = 24-28, 8/7/6 = 34/35/36 (9 is ignored).
+;   Uses: all
+; ---------------------------------------------------------------------------
 SETTINGS:
         CALL CLS
         LD HL,SETCOL
@@ -523,7 +647,12 @@ SEW1:   LD B,A
         CALL DRAWVAL
         JR SEWLP
 
-; advance setting B to its next value (wrapping)
+; ---------------------------------------------------------------------------
+; NEXTSET - Advance setting B to its next value, wrapping from max back to min
+;   (limits in SETLIM), then apply the settings (APPLYSET).
+;   In:   B = setting number 0-7
+;   Uses: AF, BC, DE, HL
+; ---------------------------------------------------------------------------
 NEXTSET:
         LD A,B
         ADD A,A
@@ -551,7 +680,12 @@ NEXTSET:
 NS1:    LD (HL),A
         JP APPLYSET
 
-; key repeat timings follow the setting
+; ---------------------------------------------------------------------------
+; APPLYSET - Apply settings that act immediately: key repeat delay/rate from
+;   REPTAB, picture position (patches the JP at HRJP into the NOP run
+;   of the display routine) and the 50/60 Hz margin (MARGIN).
+;   Uses: AF, DE, HL
+; ---------------------------------------------------------------------------
 APPLYSET:
         LD A,(SET_REP)
         LD E,A
@@ -580,7 +714,14 @@ APPLYSET:
 AS1:    LD (MARGIN),A
         RET
 
-; redraw the value of setting B
+; ---------------------------------------------------------------------------
+; DRAWVAL - Clear and redraw the value of setting B on the settings screen
+;   (right-hand column, row y = 30 + 15*B). Numeric settings (lives,
+;   start web, screen position) are printed as numbers, the rest as
+;   text from VALTABS.
+;   In:   B = setting number 0-7
+;   Uses: all
+; ---------------------------------------------------------------------------
 DRAWVAL:
         LD A,B
         ADD A,A
@@ -656,7 +797,13 @@ DVW1:   CALL PRDEC2
 DVPOS:  LD A,(SET_POS)
         JR DVW1
 
-; HL = HL * (speed factor)/4    speed factor 2..6
+; ---------------------------------------------------------------------------
+; SPDSCALE - Scale a speed by the Speed setting: HL = HL * (SET_SPD+2) / 4,
+;   i.e. 50%, 75%, 100%, 125% or 150%.
+;   In:   HL = speed (8.8)
+;   Out:  HL = scaled speed
+;   Uses: AF, B, DE, HL
+; ---------------------------------------------------------------------------
 SPDSCALE:
         LD A,(SET_SPD)
         ADD A,2
@@ -671,7 +818,14 @@ SP1:    ADD HL,DE
         RR L
         RET
 
-; decode LAST_K: A = row*8 + column of the key held, $FF if none
+; ---------------------------------------------------------------------------
+; KEYCODE - Decode the ROM's last keyboard scan (LAST_K) into a single key
+;   code = row*8 + column (rows: SHIFT-V=0 ... SPACE-B=7; columns
+;   0-4 from the outside in). With several keys down it reports the
+;   lowest row and column. Used for menu keys and H/Q.
+;   Out:  A = key code, or $FF if no key
+;   Uses: AF, BC, HL
+; ---------------------------------------------------------------------------
 KEYCODE:
         LD HL,(LAST_K)
         LD A,H
@@ -705,6 +859,21 @@ KCN:    LD A,$FF
 ; ===========================================================================
 ;  LEVEL SET-UP
 ; ===========================================================================
+
+; ---------------------------------------------------------------------------
+; SETUPLEVEL - Set up LEVEL: builds the web (SETUPSHAPE) and works out the
+;   difficulty from the level number L (0 based):
+;     enemy speed $0300 + 16L (max $0700), bullet speed $0700, both
+;     scaled by the Speed setting; flip interval 32-2L (min 8);
+;     spawn interval 22-2L (min 6); carrier chance (L-1)*10 (max 70);
+;     enemy fire 2+L (max 16) scaled by the Enemy fire setting;
+;     rim crawl interval 10-L/2 (min 4); wave size 8+L+2*(L/16)
+;     (max 30) scaled by the Enemies setting; driller, roller and
+;     sparker chances (PROB). Seeds RSEED from L so a level always
+;     attacks the same way, gives 2 zaps, clears the spines and
+;     picks the web colour for this 16-level cycle.
+;   Uses: all
+; ---------------------------------------------------------------------------
 SETUPLEVEL:
         LD A,(LEVEL)
         AND 15
@@ -865,7 +1034,13 @@ SL9:    LD (HL),255
         LD (TUBECOL),A
         RET
 
-; A = level, B = first level, C = step, D = cap -> A = chance out of 256
+; ---------------------------------------------------------------------------
+; PROB - Chance (out of 256) of a newer enemy type: 0 before its first level,
+;   then step per level after that, capped.
+;   In:   A = level, B = first level, C = step, D = cap
+;   Out:  A = chance
+;   Uses: AF, E
+; ---------------------------------------------------------------------------
 PROB:   SUB B
         JR C,PR0
         INC A
@@ -882,7 +1057,12 @@ PR2:    LD A,D
 PR0:    XOR A
         RET
 
-; ---- "LEVEL nn" screen ----
+; ---------------------------------------------------------------------------
+; LEVELINTRO - The LEVEL nn screen between webs, with the web bonus earned by
+;   the last dive (then cleared) and DEMO in the demo. Shows for
+;   60 frames.
+;   Uses: all
+; ---------------------------------------------------------------------------
 LEVELINTRO:
         CALL CLS
         LD A,(TUBECOL)
@@ -931,7 +1111,11 @@ LI2:    CALL SETXOR
         LD B,60
         JP DELAYF
 
-; ---- clear enemy and shot tables ----
+; ---------------------------------------------------------------------------
+; CLEAROBJ - Empty the enemy table and mark every player shot as unused and not
+;   drawn (drawn depth $FF).
+;   Uses: AF, B, HL
+; ---------------------------------------------------------------------------
 CLEAROBJ:
         LD HL,ENEMY
         LD B,MAXE*ESIZE
@@ -950,7 +1134,19 @@ CO0b:   LD (HL),0
         DJNZ CO0b
         RET
 
-; ---- shape set-up: A = shape 0..15; builds the projection table ----
+; ---------------------------------------------------------------------------
+; SETUPSHAPE - Build the web for shape A (0-15):
+;     1. find its record in SHAPES (records are variable length);
+;     2. read the flags (closed, mirrored), vanishing point and start
+;        lane;
+;     3. unpack the 17 rim points into the first row of PROJ,
+;        rebuilding mirrored shapes (point j = mirror of point c-j,
+;        x -> 256-x; point 16 = point 0 when c = 15);
+;     4. project the rim towards the vanishing point at the 9 stored
+;        depths 0,4..32 (DSCALE), in place, into PROJ.
+;   In:   A = shape number
+;   Uses: all
+; ---------------------------------------------------------------------------
 SETUPSHAPE:
         LD HL,SHAPES
         OR A
@@ -1065,6 +1261,11 @@ SS2:    PUSH BC
         JR NZ,SS1
         RET
 
+; ---------------------------------------------------------------------------
+; PPUT - Store A at (PPTR) and advance PPTR.
+;   In:   A = byte
+;   Uses: -
+; ---------------------------------------------------------------------------
 PPUT:   PUSH HL
         LD HL,(PPTR)
         LD (HL),A
@@ -1073,7 +1274,13 @@ PPUT:   PUSH HL
         POP HL
         RET
 
-; C = rim coordinate, A = vanishing coordinate -> A = v + (c-v)*PS/256
+; ---------------------------------------------------------------------------
+; PROJ1 - Project one coordinate towards the vanishing point:
+;   A = v + (c - v) * PS / 256.
+;   In:   C = rim coordinate, A = vanishing-point coordinate, (PS) = scale
+;   Out:  A = projected coordinate
+;   Uses: AF, BC
+; ---------------------------------------------------------------------------
 PROJ1:  LD B,A
         LD A,C
         SUB B
@@ -1088,6 +1295,12 @@ PJN:    NEG
         SUB C
         RET
 
+; ---------------------------------------------------------------------------
+; SCALEA - A = round(A * (PS) / 256).
+;   In:   A
+;   Out:  A
+;   Uses: AF
+; ---------------------------------------------------------------------------
 SCALEA: PUSH BC
         PUSH DE
         PUSH HL
@@ -1104,7 +1317,12 @@ SC1:    POP HL
         POP BC
         RET
 
-; HL = H * E   (uses B, D)
+; ---------------------------------------------------------------------------
+; MUL8 - 8 x 8 bit unsigned multiply.
+;   In:   H, E
+;   Out:  HL = H * E
+;   Uses: AF, B, D, HL
+; ---------------------------------------------------------------------------
 MUL8:   LD D,0
         LD L,D
         LD B,8
@@ -1117,9 +1335,16 @@ M8N:    DJNZ M8
 ; ===========================================================================
 ;  GEOMETRY
 ; ===========================================================================
-; D = depth 0..32, E = edge point 0..16 -> HL -> points E and E+1 at that depth.
-; Depths 0,4,8..32 are stored in PROJ; the others are interpolated between
-; their neighbours into EDGEBUF.  Preserves DE.
+
+; ---------------------------------------------------------------------------
+; PTADDR - Rim/edge points of a lane at any depth. Depths 0,4,8..32 are read
+;   straight from PROJ; depths in between are interpolated (1/4, 1/2
+;   or 3/4 of the way to the next stored depth) into EDGEBUF. Either
+;   way HL points at 4 bytes: x,y of edge point E then of point E+1.
+;   In:   D = depth 0-32, E = edge point 0-16
+;   Out:  HL -> x0,y0,x1,y1
+;   Uses: AF, BC, HL (DE kept)
+; ---------------------------------------------------------------------------
 PTADDR: LD A,D
         AND 3
         LD (PFRAC),A
@@ -1181,7 +1406,14 @@ PTF:    LD A,(DE)               ; 3/4 of the way: halfway, then halfway to furth
 PTX:    POP DE
         LD HL,EDGEBUF
         RET
-; store A, step all three pointers; NZ while bytes remain
+
+; ---------------------------------------------------------------------------
+; PTPUT - Helper for PTADDR: store A at (BC), step DE, HL and BC, and return
+;   NZ while EDGEBUF is not yet full.
+;   In:   A
+;   Out:  NZ = more to do
+;   Uses: AF, BC, DE, HL
+; ---------------------------------------------------------------------------
 PTPUT:  LD (BC),A
         INC DE
         INC HL
@@ -1190,8 +1422,15 @@ PTPUT:  LD (BC),A
         CP (EDGEBUF+4)&$FF
         RET
 
-; point inside a lane.  D = depth, E = lane, A = across 0..8 (eighths)
-; -> B = x, C = y.   Uses the two lane edges, their midpoint and shifts only.
+; ---------------------------------------------------------------------------
+; LANEPT - A point inside a lane: across position f in eighths (0 = left
+;   edge, 4 = centre, 8 = right edge) at a given depth. Uses the two
+;   edges and their midpoint with FTAB (base point, target point,
+;   shift), so no multiplication is needed.
+;   In:   D = depth, E = lane, A = f (0-8)
+;   Out:  B = x, C = y
+;   Uses: all
+; ---------------------------------------------------------------------------
 LANEPT: LD (LPF),A
         CALL PTADDR
         LD (PE0),HL
@@ -1237,7 +1476,14 @@ LANEPT: LD (LPF),A
         LD B,A
         RET
 
-; A = 0/1/2 -> DE = edge 0 / centre / edge 1 pointer
+; ---------------------------------------------------------------------------
+; SELPT - Pick one of the three LANEPT points: 0 = left edge (PE0),
+;   1 = centre (PC0), 2 = right edge (PE1). PE0, PC0, PE1 must stay
+;   next to each other in memory.
+;   In:   A = 0-2
+;   Out:  DE -> point
+;   Uses: AF, DE
+; ---------------------------------------------------------------------------
 SELPT:  PUSH HL
         ADD A,A
         LD E,A
@@ -1250,7 +1496,12 @@ SELPT:  PUSH HL
         POP HL
         RET
 
-; A = base, C = target -> A = base + (target-base) >> LSH  (LSH 0 = base)
+; ---------------------------------------------------------------------------
+; SLERP - A = base + (target - base) >> LSH, signed; LSH 0 returns base.
+;   In:   A = base, C = target, (LSH) = shift 0-2
+;   Out:  A
+;   Uses: AF, BC
+; ---------------------------------------------------------------------------
 SLERP:  LD B,A
         LD A,(LSH)
         OR A
@@ -1268,6 +1519,13 @@ SLN:    NEG
         LD A,B
         SUB C
         RET
+
+; ---------------------------------------------------------------------------
+; SHRA - A = A >> (LSH), unsigned.
+;   In:   A
+;   Out:  A
+;   Uses: AF
+; ---------------------------------------------------------------------------
 SHRA:   PUSH BC
         LD B,A
         LD A,(LSH)
@@ -1282,7 +1540,12 @@ SH1:    SRL A
 ; across position f (eighths): base point, target point, shift
 ; points: 0 = left edge, 1 = lane centre, 2 = right edge
 
-; HL -> edge point (x,y), next edge follows -> CPT = midpoint, B = x, C = y
+; ---------------------------------------------------------------------------
+; MIDPT - Midpoint of two consecutive points, stored in CPT.
+;   In:   HL -> x0,y0,x1,y1
+;   Out:  B = x, C = y, CPT = (x,y)
+;   Uses: AF, BC, HL
+; ---------------------------------------------------------------------------
 MIDPT:  LD A,(HL)
         INC HL
         INC HL
@@ -1300,8 +1563,15 @@ MIDPT:  LD A,(HL)
         LD C,A
         RET
 
-; draw an object script.  A = lane, B = depth, HL = script
-; script byte: bit7 pen-up, bits 6-3 across (0-8), bits 2-0 extra depth.
+; ---------------------------------------------------------------------------
+; DRAWOBJ - Draw (XOR) an object script on a lane. Script bytes: bit 7 = move
+;   without drawing, bits 6-3 = across position f (0-8), bits 2-0 =
+;   extra depth 0-4, or 5-7 = outward 1-3 (outside the rim, used by
+;   the claw: see DOOUT). $FF ends the script. Drawing the same
+;   script again erases it.
+;   In:   A = lane, B = base depth, HL -> script
+;   Uses: all
+; ---------------------------------------------------------------------------
 DRAWOBJ:
         LD (OLANE),A
         LD A,B
@@ -1323,6 +1593,17 @@ DO1:    LD A,(HL)
         JR NC,DOOUT
         CALL OBJPT
         JR DODRAW
+
+; ---------------------------------------------------------------------------
+; DOOUT - Part of DRAWOBJ: a point outside the rim. Takes the rim point at
+;   the current across position and moves it at right angles to the
+;   lane's stretch of rim by k/4 of a direction scaled to 9-17 pixels,
+;   so the claw keeps its size on short, steep or corner lanes. The
+;   result is kept clear of the score line and the screen edges.
+;   In:   A = script depth field (5-7)
+;   Out:  B = x, C = y
+;   Uses: all
+; ---------------------------------------------------------------------------
 DOOUT:  SUB 4                   ; outward by k = 1..3 (claw parts outside the rim)
         LD (OK),A
         XOR A
@@ -1399,7 +1680,13 @@ DO3:    LD A,B
         POP HL
         JP DO1
 
-; point of the current object: A = extra depth, (OF) = across -> B = x, C = y
+; ---------------------------------------------------------------------------
+; OBJPT - Point of the current DRAWOBJ object at extra depth A and across
+;   position (OF); depth is capped at 31.
+;   In:   A = extra depth
+;   Out:  B = x, C = y
+;   Uses: all
+; ---------------------------------------------------------------------------
 OBJPT:  LD B,A
         LD A,(OD)
         ADD A,B
@@ -1412,7 +1699,12 @@ OP1:    LD D,A
         LD A,(OF)
         JP LANEPT
 
-; A = larger of |DE| and |HL| (both small signed numbers)
+; ---------------------------------------------------------------------------
+; DMAX - The larger of |DE| and |HL| for small signed numbers.
+;   In:   DE, HL
+;   Out:  A
+;   Uses: AF, C
+; ---------------------------------------------------------------------------
 DMAX:   LD A,E
         BIT 7,D
         JR Z,DM1
@@ -1427,7 +1719,12 @@ DM2:    CP C
         LD A,C
         RET
 
-; DE = DE * k / 4 for k = (OK) 1..3 (signed)
+; ---------------------------------------------------------------------------
+; SCK - DE = DE * k / 4 for k = (OK) 1-3, signed.
+;   In:   DE
+;   Out:  DE
+;   Uses: AF, BC, DE
+; ---------------------------------------------------------------------------
 SCK:    SRA D
         RR E                    ; d/2
         LD A,(OK)
@@ -1447,7 +1744,12 @@ SCK:    SRA D
         LD D,A
         RET
 
-; A = A + DE, clamped to 0..255
+; ---------------------------------------------------------------------------
+; ADDCLAMP - A = A + DE, clamped to 0-255.
+;   In:   A, DE (signed)
+;   Out:  A
+;   Uses: AF, HL
+; ---------------------------------------------------------------------------
 ADDCLAMP:
         LD L,A
         LD H,0
@@ -1463,7 +1765,11 @@ ADDCLAMP:
 RF0:    XOR A
         RET
 
-; line from (CURX,CURY) to (B,C); preserves BC
+; ---------------------------------------------------------------------------
+; LINETO - Line from the current point (CURX,CURY) to (B,C).
+;   In:   B = x, C = y
+;   Uses: AF, DE, HL (BC kept)
+; ---------------------------------------------------------------------------
 LINETO: PUSH BC
         LD A,(CURX)
         LD (LX0),A
@@ -1477,12 +1783,20 @@ LINETO: PUSH BC
         POP BC
         RET
 
-; line from H=y0,L=x0 to D=y1,E=x1
+; ---------------------------------------------------------------------------
+; LINEHD - Line from (L,H) to (E,D).
+;   In:   L = x0, H = y0, E = x1, D = y1
+;   Uses: all
+; ---------------------------------------------------------------------------
 LINEHD: LD (LX0),HL
         LD (LX1),DE
         JP LINE
 
-; ---- draw the tube (OR mode) ----
+; ---------------------------------------------------------------------------
+; DRAWTUBE - Draw the web (call in OR mode): rim polyline, far-end polyline
+;   and the 17 lines joining them.
+;   Uses: all
+; ---------------------------------------------------------------------------
 DRAWTUBE:
         LD D,0
         CALL POLYD
@@ -1514,7 +1828,11 @@ DT1:    PUSH DE
         JR NZ,DT1
         RET
 
-; polyline of the 17 edge points at depth D
+; ---------------------------------------------------------------------------
+; POLYD - Polyline through the 17 edge points at depth D.
+;   In:   D = depth
+;   Uses: all
+; ---------------------------------------------------------------------------
 POLYD:  LD E,0
 PD1:    PUSH DE
         CALL PTADDR
@@ -1540,6 +1858,12 @@ PD1:    PUSH DE
 ; ===========================================================================
 ;  LINE DRAWING  (Bresenham, OR or XOR plotting)
 ; ===========================================================================
+
+; ---------------------------------------------------------------------------
+; SETOR - Make LINE plot with OR (draw only). SETXOR makes it plot with XOR
+;   (draw/erase). Both patch the four plot instructions in LINE.
+;   Uses: AF
+; ---------------------------------------------------------------------------
 SETOR:  LD A,$B1                ; OR C
         JR SETM
 SETXOR: LD A,$A9                ; XOR C
@@ -1549,7 +1873,14 @@ SETM:   LD (XOP),A
         LD (YOP2),A
         RET
 
-; draw (LX0,LY0)-(LX1,LY1).  Endpoints may be swapped.
+; ---------------------------------------------------------------------------
+; LINE - Bresenham line from (LX0,LY0) to (LX1,LY1) in the current mode.
+;   Endpoints may be swapped (so set all four before each call).
+;   Lines with an end at or below row SCRH are skipped, to protect the
+;   line buffers that follow the bitmap. The step direction and the
+;   x-major / y-major loops are patched in place for speed.
+;   Uses: all
+; ---------------------------------------------------------------------------
 LINE:   LD A,(LY0)
         CP SCRH
         RET NC
@@ -1662,7 +1993,13 @@ YOP2:   XOR C
         LD (HL),A
         RET
 
-; D = x, E = y -> HL = byte address, C = pixel mask
+; ---------------------------------------------------------------------------
+; PIXADDR - Bitmap address and pixel mask of a point.
+;   Address = HSCR + y*32 + x/8.
+;   In:   D = x, E = y
+;   Out:  HL = byte address, C = mask
+;   Uses: AF, C, HL
+; ---------------------------------------------------------------------------
 PIXADDR:
         LD A,E
         RRCA
@@ -1699,6 +2036,10 @@ PA1:    LD C,(HL)
         POP HL
         RET
 
+; ---------------------------------------------------------------------------
+; CLS - Clear the whole bitmap.
+;   Uses: BC, DE, HL
+; ---------------------------------------------------------------------------
 CLS:    LD HL,HSCR
         LD DE,HSCR+1
         LD BC,SCRH*32-1
@@ -1709,7 +2050,15 @@ CLS:    LD HL,HSCR
 ; ===========================================================================
 ;  TEXT
 ; ===========================================================================
-; print 0-terminated string at HL using TX,TY,TSX,TSY
+
+; ---------------------------------------------------------------------------
+; PRINT - Print a 0-terminated string with the vector font at (TX,TY), scale
+;   (TSX,TSY); TX advances by 6*TSX per character. Bytes $80+n print
+;   dictionary word n (DICT/DICTW in text.inc).
+;   In:   HL -> string
+;   Out:  HL -> the terminating 0
+;   Uses: all
+; ---------------------------------------------------------------------------
 PRINT:  LD A,(HL)
         OR A
         RET Z
@@ -1732,7 +2081,12 @@ PTOK:   AND $7F                 ; a token: print dictionary word n
         POP HL
         JR PRINT
 
-; list of strings: each entry  y, x, sy, sx, "text",0 ... terminated by $FF
+; ---------------------------------------------------------------------------
+; PRINTLIST - Print a list of strings, each preceded by y, x, scale y, scale x;
+;   the list ends with $FF.
+;   In:   HL -> list
+;   Uses: all
+; ---------------------------------------------------------------------------
 PRINTLIST:
         LD A,(HL)
         CP $FF
@@ -1752,6 +2106,13 @@ PRINTLIST:
         INC HL
         JR PRINTLIST
 
+; ---------------------------------------------------------------------------
+; PCHAR - Draw one character with the vector font. The glyph is found through
+;   FONTTAB (offset/2 from GLYPHS); each glyph byte is bit 7 = move,
+;   bits 6-4 = x 0-4, bits 3-0 = y 0-6, $FF ends it.
+;   In:   A = character (ASCII 32-90)
+;   Uses: all
+; ---------------------------------------------------------------------------
 PCHAR:  CP ' '
         JR Z,PCADV
         SUB 32
@@ -1814,7 +2175,12 @@ PCADV:  LD A,(TSX)
         LD (HL),A
         RET
 
-; A = A * B  (small numbers)
+; ---------------------------------------------------------------------------
+; MULSM - Small multiply: A = A * B.
+;   In:   A, B
+;   Out:  A
+;   Uses: AF, BC
+; ---------------------------------------------------------------------------
 MULSM:  LD C,A
         XOR A
         INC B
@@ -1823,7 +2189,11 @@ MS1:    DEC B
         ADD A,C
         JR MS1
 
-; print A (0..99) as two digits
+; ---------------------------------------------------------------------------
+; PRDEC2 - Print A (0-99) as two digits.
+;   In:   A
+;   Uses: all
+; ---------------------------------------------------------------------------
 PRDEC2: LD C,0
 PD2a:   SUB 10
         JR C,PD2b
@@ -1839,7 +2209,13 @@ PD2b:   ADD A,'0'+10
         LD HL,NUMBUF
         JP PRINT
 
-; HL -> 3 BCD bytes (most significant first) -> NUMBUF "000000",0
+; ---------------------------------------------------------------------------
+; BCDSTR - Convert 3 BCD bytes (most significant first) to six ASCII digits in
+;   NUMBUF.
+;   In:   HL -> BCD
+;   Out:  NUMBUF
+;   Uses: AF, B, DE, HL
+; ---------------------------------------------------------------------------
 BCDSTR: LD DE,NUMBUF
         LD B,3
 BS1:    LD A,(HL)
@@ -1865,6 +2241,14 @@ BS1:    LD A,(HL)
 ; ===========================================================================
 ;  HUD
 ; ===========================================================================
+
+; ---------------------------------------------------------------------------
+; DRAWHUD - Redraw the score line (rows 0-9) as flagged by HUDDIRTY:
+;   bit 0 = score and enemies-left numbers only, bit 1 = everything
+;   (score, ZAP n, LEVEL nn or DEMO, LEFT nn, spare lives as small
+;   claws). Drawn in OR mode; leaves XOR mode set.
+;   Uses: all
+; ---------------------------------------------------------------------------
 DRAWHUD:
         LD A,(HUDDIRTY)
         LD B,A
@@ -1952,7 +2336,11 @@ HU2:    PUSH BC
         DJNZ HU2
 HU9:    JP SETXOR
 
-; clear B bytes from column C on HUD rows 0..7
+; ---------------------------------------------------------------------------
+; HUDCLR - Clear B bytes starting at column C on HUD rows 0-7.
+;   In:   B = width in bytes, C = first column
+;   Uses: AF, BC, DE, HL
+; ---------------------------------------------------------------------------
 HUDCLR: LD HL,HSCR
         LD E,C
         LD D,0
@@ -1971,6 +2359,10 @@ HC2:    LD (HL),0
         JR NZ,HC1
         RET
 
+; ---------------------------------------------------------------------------
+; HUDSC - Print the score at the left of the HUD.
+;   Uses: all
+; ---------------------------------------------------------------------------
 HUDSC:  LD HL,$0104
         LD (TX),HL
         LD HL,SCORE
@@ -1978,7 +2370,11 @@ HUDSC:  LD HL,$0104
         LD HL,NUMBUF
         JP PRINT
 
-; enemies still to beat on this web: waiting + on the web (not bullets)
+; ---------------------------------------------------------------------------
+; HUDLEFT - Print how many enemies are still to beat on this web: those still
+;   to come (SPAWNLEFT) plus those on the web, not counting bullets.
+;   Uses: all
+; ---------------------------------------------------------------------------
 HUDLEFT:
         LD HL,$01A8             ; x=168
         LD (TX),HL
@@ -2001,7 +2397,11 @@ HL2:    LD DE,ESIZE
         LD A,99
 HL3:    JP PRDEC2
 
-; ---- scoring: add BCD DE to SCORE ----
+; ---------------------------------------------------------------------------
+; ADDSC - Add a BCD amount to SCORE and flag the score for redrawing.
+;   In:   DE = BCD amount (e.g. $0150)
+;   Uses: AF, HL
+; ---------------------------------------------------------------------------
 ADDSC:  LD HL,SCORE+2
         LD A,(HL)
         ADD A,E
@@ -2021,7 +2421,11 @@ ADDSC:  LD HL,SCORE+2
         SET 0,(HL)
         RET
 
-; extra life every 20000
+; ---------------------------------------------------------------------------
+; BONUSCHK - Extra life every 20,000 points (NEXTBON holds the next threshold
+;   in BCD ten-thousands); at most 9 lives.
+;   Uses: AF, B
+; ---------------------------------------------------------------------------
 BONUSCHK:
         LD A,(NEXTBON)
         LD B,A
@@ -2044,7 +2448,16 @@ BC1:    LD A,3
 ; ===========================================================================
 ;  INPUT
 ; ===========================================================================
-; A = bit0 fire, bit1 left, bit2 right (pressed = 1)
+
+; ---------------------------------------------------------------------------
+; GETKEYS - Read the game keys from LAST_K (scanned by the ROM every frame).
+;   Keys are read by keyboard column: fire = column of SPACE/ENTER/0,
+;   left = column of Z/O, right = column of X/8. The 5 key also means
+;   left (cursor keys and joysticks). SHIFT means zapper only when
+;   pressed on its own (SHIFT+5/8 are cursor keys).
+;   Out:  A: bit 0 fire, 1 left, 2 right, 3 zapper
+;   Uses: AF, BC, HL
+; ---------------------------------------------------------------------------
 GETKEYS:
         LD HL,(LAST_K)
         LD A,H
@@ -2067,7 +2480,13 @@ GK1:    LD A,L
 GK2:    LD A,B
         RET
 
-; keys for this update: the player's, or the demo's own play
+; ---------------------------------------------------------------------------
+; READKEYS - Keys for this update: the player's (GETKEYS) or, in the demo, the
+;   demo's own: fire always, and every other update a tap towards
+;   the enemy nearest the rim.
+;   Out:  A as GETKEYS
+;   Uses: all
+; ---------------------------------------------------------------------------
 READKEYS:
         LD A,(DEMO)
         OR A
@@ -2094,7 +2513,11 @@ READKEYS:
         LD A,5                  ; right
         RET
 
-; most dangerous enemy (lowest depth): A = D = lane ($FF none), (TGTPTR)
+; ---------------------------------------------------------------------------
+; TARGET - Find the enemy nearest the rim (lowest depth), ignoring bullets.
+;   Out:  A = D = its lane ($FF if none), (TGTPTR) -> its record
+;   Uses: AF, BC, DE, HL
+; ---------------------------------------------------------------------------
 TARGET: LD HL,ENEMY
         LD B,MAXE
         LD C,$FF
@@ -2125,6 +2548,12 @@ TG2:    PUSH DE
         LD A,D
         RET
 
+; ---------------------------------------------------------------------------
+; INPUT - Handle this update's keys: zapper on a new press, movement
+;   (MOVECLAW), and fire (one shot at a time into a free slot, with a
+;   2-update cool-down).
+;   Uses: all
+; ---------------------------------------------------------------------------
 INPUT:  CALL READKEYS
         LD (KEYS),A
         AND 8                   ; zapper, on a new press only
@@ -2138,7 +2567,13 @@ INPUT:  CALL READKEYS
 IZ0:    CALL MOVECLAW
         JR IN3
 
-; left / right with tap and auto-repeat (KEYS already read)
+; ---------------------------------------------------------------------------
+; MOVECLAW - Move the claw left/right: a new press moves one lane at once; a
+;   held key repeats after RDELAY frames and then every RRATE frames
+;   (timed by FRAMES, so independent of the game speed).
+;   In:   (KEYS)
+;   Uses: AF, BC, HL
+; ---------------------------------------------------------------------------
 MOVECLAW:
         LD A,(KEYS)
         AND 6
@@ -2205,7 +2640,13 @@ IN6:    LD (HL),1
         LD (FIRECOOL),A
         RET
 
-; A = lane, C = +1/-1 -> A = new lane (wraps on closed tubes, stops on open)
+; ---------------------------------------------------------------------------
+; NEXTLANE - The lane next to A in direction C. Closed webs wrap round; open
+;   webs stop at the ends (A is returned unchanged).
+;   In:   A = lane, C = +1 or $FF
+;   Out:  A = new lane
+;   Uses: AF
+; ---------------------------------------------------------------------------
 NEXTLANE:
         PUSH BC
         LD B,A
@@ -2224,7 +2665,13 @@ NL1:    CP 16
 NL2:    POP BC
         RET
 
-; A = lane -> C = direction towards the player (0 = same lane)
+; ---------------------------------------------------------------------------
+; TOWARD - Direction from lane A towards the claw: the shorter way round on
+;   closed webs.
+;   In:   A = lane
+;   Out:  C = +1, $FF, or 0 if same lane
+;   Uses: AF, BC
+; ---------------------------------------------------------------------------
 TOWARD: LD B,A
         LD A,(PLANE)
         SUB B
@@ -2249,8 +2696,16 @@ TW_O:   BIT 7,A
 ; ===========================================================================
 ;  OBJECTS
 ; ===========================================================================
-; call DE for each record: HL = table, B = count, C = record size.
-; The record is copied to CBUF, processed, and copied back.
+
+; ---------------------------------------------------------------------------
+; FOREACH - Call a routine for each record of a table. Each record is copied
+;   to CBUF, processed there (CE_* / CS_* names) and copied back.
+;   Records that are empty and not on screen are skipped. Record size
+;   ESIZE means enemies (drawn type at +5), otherwise shots (drawn
+;   depth at +3).
+;   In:   HL = table, B = count, C = record size, DE = routine
+;   Uses: all
+; ---------------------------------------------------------------------------
 FOREACH:
         LD (FECALL+1),DE
         LD A,C
@@ -2296,13 +2751,21 @@ FESKIP: POP HL
         DJNZ FE1
         RET
 
-; ---- update then redraw one shot / one enemy ----
+; ---------------------------------------------------------------------------
+; UDS1 - Per-shot routine for FOREACH: move the shot (UPDS1), then redraw it
+;   (DRAWS1). UDE1 does the same for an enemy (UPDE1, DRAWE1).
+;   Uses: all
+; ---------------------------------------------------------------------------
 UDS1:   CALL UPDS1
         JP DRAWS1
 UDE1:   CALL UPDE1
         JP DRAWE1
 
-; ---- player shot update ----
+; ---------------------------------------------------------------------------
+; UPDS1 - Move a player shot 20 depth units down the web; it disappears past
+;   the far end.
+;   Uses: AF
+; ---------------------------------------------------------------------------
 UPDS1:  LD A,(CS_ACT)
         OR A
         RET Z
@@ -2315,7 +2778,11 @@ UPDS1:  LD A,(CS_ACT)
 US1:    LD (CS_Z),A
         RET
 
-; ---- player shot draw: a small diamond of pixels at the lane centre ----
+; ---------------------------------------------------------------------------
+; DRAWS1 - Redraw a shot if its depth step changed: erase the old dot, draw
+;   the new one (SHOTPLOT).
+;   Uses: all
+; ---------------------------------------------------------------------------
 DRAWS1: LD B,$FF
         LD A,(CS_ACT)
         OR A
@@ -2343,7 +2810,11 @@ DS2:    POP BC
         LD A,(CS_LANE)
         LD (CS_DLANE),A
 
-; A = lane, B = depth: XOR a 2x2 dot at the lane centre
+; ---------------------------------------------------------------------------
+; SHOTPLOT - XOR a 2x2 dot at the centre of a lane at a depth.
+;   In:   A = lane, B = depth
+;   Uses: all
+; ---------------------------------------------------------------------------
 SHOTPLOT:
         LD E,A
         LD D,B
@@ -2369,7 +2840,11 @@ SHOTPLOT:
         LD (HL),A
         RET
 
-; ---- enemy update ----
+; ---------------------------------------------------------------------------
+; UPDE1 - Per-enemy update: dispatch on type (1 bowtie, 2 carrier, 3 bullet,
+;   4 driller, 5 roller, 6 sparker).
+;   Uses: all
+; ---------------------------------------------------------------------------
 UPDE1:  LD A,(CE_TYPE)
         DEC A
         JP Z,UEFLIP             ; 1 bowtie
@@ -2385,7 +2860,14 @@ UPDE1:  LD A,(CE_TYPE)
         JP Z,UESPARK            ; 6 sparker
         RET
 
-; ---- bowtie: climbs, flips between lanes, crawls round the rim ----
+; ---------------------------------------------------------------------------
+; UEFLIP - Bowtie: climbs at ESPEED; every FLIPINT(+random) updates flips into
+;   a random neighbouring lane; fires bullets now and then
+;   (FIREPROB). On the rim it crawls towards the claw one lane each
+;   CRAWLINT updates, and grabs the claw (PDEAD) if it is still in the
+;   claw's lane when its timer runs out.
+;   Uses: all
+; ---------------------------------------------------------------------------
 UEFLIP: CALL FLIPSTEP
         LD A,(CE_Z)
         OR A
@@ -2443,7 +2925,11 @@ UFGRAB: LD A,1
         LD (PDEAD),A
         RET
 
-; advance a flip in progress; on the last phase move to the new lane
+; ---------------------------------------------------------------------------
+; FLIPSTEP - Advance a bowtie flip: phases 1 and 2 are drawn, then the lane
+;   changes and the flip ends.
+;   Uses: AF, BC
+; ---------------------------------------------------------------------------
 FLIPSTEP:
         LD A,(CE_FLIP)
         OR A
@@ -2467,7 +2953,12 @@ FS2:    LD A,(CE_LANE)
         LD (CE_FLIP),A
         RET
 
-; start a flip in direction C unless already flipping or at the end of an open web
+; ---------------------------------------------------------------------------
+; STARTFLIP - Start a flip in direction C unless already flipping or at the
+;   end of an open web. CE_FLIP = 1, plus bit 7 for leftwards.
+;   In:   C = +1 or $FF
+;   Uses: AF, B
+; ---------------------------------------------------------------------------
 STARTFLIP:
         LD A,(CE_FLIP)
         OR A
@@ -2483,7 +2974,11 @@ STARTFLIP:
         LD (CE_FLIP),A
         RET
 
-; ---- carrier: climbs slowly, splits into two bowties at the rim ----
+; ---------------------------------------------------------------------------
+; UETANK - Carrier: climbs at half speed; at the rim it becomes a bowtie and
+;   releases a second one in the other neighbouring lane.
+;   Uses: all
+; ---------------------------------------------------------------------------
 UETANK: LD HL,(ESPEED)
         SRL H
         RR L
@@ -2508,7 +3003,11 @@ UETANK: LD HL,(ESPEED)
         LD B,1
         JP SPAWNE
 
-; ---- bullet ----
+; ---------------------------------------------------------------------------
+; UEBUL - Bullet: climbs at BULSPD; at the rim it hits the claw if in its
+;   lane, then disappears.
+;   Uses: all
+; ---------------------------------------------------------------------------
 UEBUL:  LD HL,(BULSPD)
         CALL MOVEZ
         LD A,(CE_Z)
@@ -2524,7 +3023,11 @@ UEBUL:  LD HL,(BULSPD)
         LD (PDEAD),A
         RET
 
-; ---- driller: climbs to a set depth leaving a spine, then backs away ----
+; ---------------------------------------------------------------------------
+; UEDRILL - Driller: climbs to the depth in its timer, lowering SPINE[lane] to
+;   its depth as it goes, then backs down the web and leaves.
+;   Uses: all
+; ---------------------------------------------------------------------------
 UEDRILL:
         LD A,(CE_FLIP)
         OR A
@@ -2559,7 +3062,12 @@ UD2:    LD HL,(CE_ZF)
         SET 0,(HL)
         RET
 
-; ---- roller: quick, rolls across the lanes, keeps rolling on the rim ----
+; ---------------------------------------------------------------------------
+; UEROLL - Roller: climbs at 1.25x speed and moves one lane every 5 updates in
+;   its direction (CE_FLIP), bouncing at the ends of open webs. On the
+;   rim it keeps rolling and grabs the claw like a bowtie.
+;   Uses: all
+; ---------------------------------------------------------------------------
 UEROLL: LD A,(CE_Z)
         OR A
         JR Z,UR2
@@ -2602,7 +3110,12 @@ UR4:    LD A,(CE_FLIP)
 UR5:    LD (CE_LANE),A
         RET
 
-; ---- sparker: parks near the rim and electrifies its lane now and then ----
+; ---------------------------------------------------------------------------
+; UESPARK - Sparker: climbs to depth 36 and parks. Then alternates 36 quiet
+;   updates and 11 sparking updates; after the first 3 sparking
+;   updates (a warning), the claw dies if it is in that lane.
+;   Uses: all
+; ---------------------------------------------------------------------------
 UESPARK:
         LD A,(CE_Z)
         CP 37
@@ -2640,7 +3153,11 @@ UK2:    LD A,(CE_FLIP)
         LD (PDEAD),A
         RET
 
-; depth -= HL (8.8), clamped at 0
+; ---------------------------------------------------------------------------
+; MOVEZ - Move the current enemy up the web: depth (8.8) -= HL, stopping at 0.
+;   In:   HL = speed (8.8)
+;   Uses: AF, DE, HL
+; ---------------------------------------------------------------------------
 MOVEZ:  EX DE,HL
         LD HL,(CE_ZF)
         OR A
@@ -2650,8 +3167,13 @@ MOVEZ:  EX DE,HL
 MZ1:    LD (CE_ZF),HL
         RET
 
-; spawn enemy: B = type, A = lane, (SPZ) = depth.  Carry set if no room,
-; otherwise HL = the new record.
+; ---------------------------------------------------------------------------
+; SPAWNE - Put a new enemy into the first free slot of the enemy table:
+;   type, lane, depth (SPZ), timer FLIPINT, no flip.
+;   In:   B = type, A = lane, (SPZ) = depth
+;   Out:  carry = table full, else HL -> the new record
+;   Uses: AF, C, DE, HL
+; ---------------------------------------------------------------------------
 SPAWNE: LD C,A
         LD HL,ENEMY
         LD DE,ESIZE
@@ -2686,7 +3208,14 @@ SE2:    POP AF
         OR A
         RET
 
-; ---- wave spawner: picks the type from the level's mix ----
+; ---------------------------------------------------------------------------
+; SPAWN - The wave: every SPAWNINT(+random) updates, while enemies remain to
+;   come, add one at the far end of a random lane. The type comes from
+;   the level's chances (TANKPROB, DRILLPROB, ROLLPROB, SPARKPROB;
+;   otherwise a bowtie). Drillers get a random depth to climb to,
+;   rollers a random direction.
+;   Uses: all
+; ---------------------------------------------------------------------------
 SPAWN:  LD A,(SPAWNLEFT)
         OR A
         RET Z
@@ -2751,9 +3280,13 @@ SPW3:   LD HL,SPAWNLEFT
         DEC (HL)
         RET
 
-; ---- enemy draw (erase old image, draw new) ----
-; the look of an enemy is its type (7 = sparker sparking), flip phase,
-; lane and depth; it is redrawn only when one of these changes.
+; ---------------------------------------------------------------------------
+; DRAWE1 - Redraw an enemy if its look changed. The look is the type (7 for a
+;   sparking sparker), flip phase, lane and depth step; the drawn look
+;   is stored in the record so it can be erased exactly. Marks the
+;   colours for repainting. Falls into DRAWENT to draw.
+;   Uses: all
+; ---------------------------------------------------------------------------
 DRAWE1: LD A,(CE_TYPE)
         LD C,A
         LD E,0
@@ -2822,7 +3355,14 @@ DE3:    POP DE
         LD (CE_DLANE),A
         ; fall through to draw the new one
 
-; draw (XOR) an enemy: A = lane, B = depth, C = look type, E = flip phase
+; ---------------------------------------------------------------------------
+; DRAWENT - Draw (XOR) an enemy look. Bowties mid-flip use SC_FLIPR/SC_FLIPL,
+;   the second phase in the neighbouring lane; a sparking sparker
+;   also gets the lightning script (SC_SPARK) down to the rim; other
+;   types use SCRTAB.
+;   In:   A = lane, B = depth, C = look type 1-7, E = flip phase
+;   Uses: all
+; ---------------------------------------------------------------------------
 DRAWENT:
         LD (DLN),A
         LD A,C
@@ -2876,7 +3416,11 @@ DN3:    LD A,C
         LD A,(DLN)
         JP DRAWOBJ
 
-; ---- player claw ----
+; ---------------------------------------------------------------------------
+; DRAWCLAW - Move the claw: when PLANE differs from the drawn lane PDLANE,
+;   erase the old claw and draw the new one (SC_CLAW at depth 0).
+;   Uses: all
+; ---------------------------------------------------------------------------
 DRAWCLAW:
         LD A,(PDLANE)
         LD HL,PLANE
@@ -2895,7 +3439,13 @@ DC1:    LD A,1
         LD HL,SC_CLAW
         JP DRAWOBJ
 
-; ---- shots against enemies ----
+; ---------------------------------------------------------------------------
+; COLLIDE - Player shots against enemies, then spines. A shot hits an enemy in
+;   its lane whose depth is between (shot - 20) and (shot + 4); it
+;   hits a spine when it reaches the spine's top, shortening it by
+;   24 (10 points).
+;   Uses: all
+; ---------------------------------------------------------------------------
 COLLIDE:
         LD HL,SHOTS
         LD (COP),HL
@@ -2984,7 +3534,12 @@ CLNEXT: LD HL,(COP)
         JP NZ,CL1
         RET
 
-; HL -> enemy record that was hit
+; ---------------------------------------------------------------------------
+; HITENEMY - An enemy was shot: carriers split into two bowties (100 points);
+;   anything else is removed and scored (SCORETYPE).
+;   In:   HL -> enemy record
+;   Uses: all
+; ---------------------------------------------------------------------------
 HITENEMY:
         LD A,(HL)
         CP 2
@@ -3010,7 +3565,11 @@ HTANK:  LD (HL),1               ; carrier becomes a bowtie...
         LD DE,$0100
         JP ADDSC
 
-; A = enemy type: add its score
+; ---------------------------------------------------------------------------
+; SCORETYPE - Add the score for enemy type A from SCORETAB.
+;   In:   A = type
+;   Uses: all
+; ---------------------------------------------------------------------------
 SCORETYPE:
         DEC A
         ADD A,A
@@ -3026,7 +3585,11 @@ SCORETYPE:
         RET Z
         JP ADDSC
 
-; ---- the zapper (SHIFT): first use clears the web, second use one enemy ----
+; ---------------------------------------------------------------------------
+; ZAPPER - SHIFT: the first use on a web destroys every enemy, the second the
+;   one nearest the rim; both flash the picture. Uses up ZAPS.
+;   Uses: all
+; ---------------------------------------------------------------------------
 ZAPPER: LD A,(ZAPS)
         OR A
         RET Z
@@ -3055,6 +3618,12 @@ ZP2:    CALL TARGET
         JR Z,FLASH
         LD HL,(TGTPTR)
         CALL ZAPONE
+
+; ---------------------------------------------------------------------------
+; FLASH - Flash the picture (inverted for 3 frames). INVERT toggles inverse
+;   video on every line buffer NOP.
+;   Uses: AF, BC, DE, HL
+; ---------------------------------------------------------------------------
 FLASH:  CALL INVERT             ; flash the whole picture
         LD B,3
         CALL DELAYF
@@ -3071,11 +3640,20 @@ IV2:    LD A,(HL)
         DEC C
         JR NZ,IV1
         RET
+
+; ---------------------------------------------------------------------------
+; ZAPONE - Remove one enemy and score it.
+;   In:   HL -> enemy record
+;   Uses: all
+; ---------------------------------------------------------------------------
 ZAPONE: LD A,(HL)
         LD (HL),0
         JR SCORETYPE
 
-; ---- redraw spines whose length changed ----
+; ---------------------------------------------------------------------------
+; DRAWSPINES - Redraw spines whose length changed (SPINE vs drawn DSPINE).
+;   Uses: all
+; ---------------------------------------------------------------------------
 DRAWSPINES:
         LD B,0
 DSP1:   LD HL,SPINE
@@ -3111,7 +3689,11 @@ DSP9:   INC B
         JR NZ,DSP1
         RET
 
-; XOR a spine: lane B, from depth A down to the far end, along the lane centre
+; ---------------------------------------------------------------------------
+; SPINELINE - XOR a spine: the lane centre from depth A to the far end.
+;   In:   A = top depth step, B = lane
+;   Uses: all
+; ---------------------------------------------------------------------------
 SPINELINE:
         PUSH BC
         LD D,A
@@ -3136,7 +3718,12 @@ SPINELINE:
         POP BC
         RET
 
-; ---- pause (H) ----
+; ---------------------------------------------------------------------------
+; PAUSE - H: show PAUSED and wait for H again (Q quits to GAMEOVER). Resets
+;   the update timer so the game does not jump on.
+;   Out:  A = 0
+;   Uses: all
+; ---------------------------------------------------------------------------
 PAUSE:  CALL PAUSETXT
 PS1:    CALL KEYCODE            ; wait for H to be let go
         CP K_H
@@ -3156,6 +3743,11 @@ PS3:    CALL KEYCODE
         RET
 PSQ:    POP HL                  ; drop the return address
         JP GAMEOVER
+
+; ---------------------------------------------------------------------------
+; PAUSETXT - Draw or erase (XOR) the PAUSED text.
+;   Uses: all
+; ---------------------------------------------------------------------------
 PAUSETXT:
         LD HL,$0202
         LD (TSX),HL
@@ -3164,7 +3756,12 @@ PAUSETXT:
         LD HL,S_PAUSED
         JP PRINT
 
-; ---- demo (attract mode) ----
+; ---------------------------------------------------------------------------
+; DEMOGO - Start the attract-mode demo: DEMO flag, end time DEMOLEN frames
+;   from now, a random web 1-8, one life (the demo never loses it),
+;   no extra lives.
+;   Uses: all
+; ---------------------------------------------------------------------------
 DEMOGO: LD A,1
         LD (DEMO),A
         LD HL,(FRAMES)          ; DEMOLEN frames from now
@@ -3184,6 +3781,11 @@ DEMOGO: LD A,1
         LD (SCORE+1),A
         LD (SCORE+2),A
         JP NG2
+
+; ---------------------------------------------------------------------------
+; ENDDEMO - Leave the demo and return to the title.
+;   Uses: all
+; ---------------------------------------------------------------------------
 ENDDEMO:
         XOR A
         LD (DEMO),A
@@ -3195,6 +3797,16 @@ ENDDEMO:
 ;  Colour is per 8x8 cell, so each object paints the cells it covers.
 ;  Boxes painted last time are put back to the web colour first.
 ; ===========================================================================
+
+; ---------------------------------------------------------------------------
+; COLOURS - Chroma81 object colours (nothing in mono). Colour is per 8x8 cell,
+;   so each object paints the cells it covers: when something was
+;   redrawn (COLDIRTY), on every other update, repaint the boxes
+;   painted last time (PAINTL) in the web colour, then paint a box
+;   round each drawn enemy (EBOX, colour from ENEMYCOL) and finally the
+;   claw (CBOX, yellow) so the claw wins overlaps.
+;   Uses: all
+; ---------------------------------------------------------------------------
 COLOURS:
         LD A,(CHROMA)
         OR A
@@ -3267,7 +3879,12 @@ CS4:    POP HL
         LD A,14                 ; yellow
         JP PAINTBOX
 
-; box around an enemy: lane E, depths D..A
+; ---------------------------------------------------------------------------
+; EBOX - Pixel box round lane E from depth D to depth A (capped at 31).
+;   In:   D = first depth, A = last depth, E = lane
+;   Out:  BX0,BY0,BX1,BY1
+;   Uses: all
+; ---------------------------------------------------------------------------
 EBOX:   PUSH AF
         CALL BOXINIT
         POP AF
@@ -3284,8 +3901,13 @@ EB1:    LD (BTMP),A
         CALL PTADDR
         JP BOX2
 
-; box around the claw on lane E: its lane to depth 3, widened 12 pixels
-; each way to take in the parts outside the rim
+; ---------------------------------------------------------------------------
+; CBOX - Pixel box round the claw on lane E: its lane to depth 3, widened by
+;   12 pixels each way to take in the parts outside the rim.
+;   In:   E = lane
+;   Out:  BX0,BY0,BX1,BY1
+;   Uses: all
+; ---------------------------------------------------------------------------
 CBOX:   LD D,0
         LD A,3
         CALL EBOX
@@ -3312,6 +3934,10 @@ CB5:    LD (HL),A
         INC HL
         RET
 
+; ---------------------------------------------------------------------------
+; BOXINIT - Start an empty box (min 255, max 0).
+;   Uses: AF
+; ---------------------------------------------------------------------------
 BOXINIT:
         LD A,255
         LD (BX0),A
@@ -3321,7 +3947,12 @@ BOXINIT:
         LD (BY1),A
         RET
 
-; add the two points at HL and HL+2 to the box
+; ---------------------------------------------------------------------------
+; BOX2 - Add the two points at HL and HL+2 to the box. BOXPT adds the point
+;   (B,C).
+;   In:   HL -> x0,y0,x1,y1  /  B = x, C = y
+;   Uses: AF, BC, HL
+; ---------------------------------------------------------------------------
 BOX2:   LD B,(HL)
         INC HL
         LD C,(HL)
@@ -3353,7 +3984,13 @@ BP3:    LD A,(BY1)
         LD (BY1),A
         RET
 
-; paint the pixel box in colour A and remember it (as cells)
+; ---------------------------------------------------------------------------
+; PAINTBOX - Convert the pixel box to cells (never the score band, never past
+;   the last band), fill it with colour A and remember it in PAINTL
+;   (up to 9 boxes).
+;   In:   A = colour
+;   Uses: all
+; ---------------------------------------------------------------------------
 PAINTBOX:
         PUSH AF
         LD HL,BX0
@@ -3396,7 +4033,11 @@ PB3:    POP AF
         LDIR
         RET
 
-; fill cells BX0..BX1, BY0..BY1 with colour A
+; ---------------------------------------------------------------------------
+; FILLBOX - Fill attribute cells BX0..BX1 x BY0..BY1 with colour A.
+;   In:   A = colour
+;   Uses: all
+; ---------------------------------------------------------------------------
 FILLBOX:
         LD (FCOL),A
         LD A,(BY0)
@@ -3424,7 +4065,12 @@ FB2:    LD (HL),A
 ; ===========================================================================
 ;  EFFECTS
 ; ===========================================================================
-; player explosion
+
+; ---------------------------------------------------------------------------
+; BURST - The claw's explosion: 8 lines from the claw (at depth BDEPTH),
+;   flashed 12 times, then a short pause.
+;   Uses: all
+; ---------------------------------------------------------------------------
 BURST:  LD A,(PLANE)
         LD E,A
         LD A,(BDEPTH)
@@ -3469,7 +4115,12 @@ BU3:    LD (LY1),A
         LD B,20
         JP DELAYF
 
-; A + signed C, clamped to 0..255
+; ---------------------------------------------------------------------------
+; ADDCL - A = A + signed C, clamped to 0-255.
+;   In:   A, C
+;   Out:  A
+;   Uses: AF
+; ---------------------------------------------------------------------------
 ADDCL:  BIT 7,C
         JR NZ,AC1
         ADD A,C
@@ -3481,8 +4132,13 @@ AC1:    ADD A,C
         XOR A
         RET
 
-; dive down the tube at the end of a level.  You can steer; touching a
-; spine kills you (carry set).
+; ---------------------------------------------------------------------------
+; WARP - The dive after a web is cleared: the claw travels down its lane 12
+;   depth units per update while the player can steer. Touching a spine
+;   (dive depth >= SPINE[lane]) explodes the claw.
+;   Out:  carry = caught on a spine
+;   Uses: all
+; ---------------------------------------------------------------------------
 WARP:   LD A,(PLANE)
         LD B,0
         LD HL,SC_CLAW
@@ -3520,6 +4176,11 @@ WA1:    CALL WAITF
         RET
 WA9:    OR A
         RET
+
+; ---------------------------------------------------------------------------
+; DIVEDRAW - Draw or erase (XOR) the claw at the dive depth.
+;   Uses: all
+; ---------------------------------------------------------------------------
 DIVEDRAW:
         LD A,(DIVEZ)
         RRCA
@@ -3534,7 +4195,12 @@ DIVEDRAW:
 ; ===========================================================================
 ;  TIMING, RANDOM, COLOUR
 ; ===========================================================================
-; wait until two frames have passed since the last call (25 game ticks/s)
+
+; ---------------------------------------------------------------------------
+; WAITF - Wait until at least 2 frames have passed since the last call: one
+;   game update is never shorter than 2 frames (25 per second).
+;   Uses: AF, B, HL
+; ---------------------------------------------------------------------------
 WAITF:  LD HL,LASTF
 WF1:    LD A,(FRAMES)
         LD B,A
@@ -3545,7 +4211,11 @@ WF1:    LD A,(FRAMES)
         LD (HL),B
         RET
 
-; wait B frames
+; ---------------------------------------------------------------------------
+; DELAYF - Wait B frames.
+;   In:   B = frames
+;   Uses: AF, BC
+; ---------------------------------------------------------------------------
 DELAYF: LD A,(FRAMES)
         LD C,A
 DF1:    LD A,(FRAMES)
@@ -3554,7 +4224,11 @@ DF1:    LD A,(FRAMES)
         DJNZ DELAYF
         RET
 
-; 16-bit xorshift.  A = random byte.  Preserves HL.
+; ---------------------------------------------------------------------------
+; RND - 16-bit xorshift random number generator (RSEED).
+;   Out:  A = random byte
+;   Uses: AF (HL kept)
+; ---------------------------------------------------------------------------
 RND:    PUSH HL
         LD HL,(RSEED)
         LD A,H
@@ -3575,7 +4249,11 @@ RND:    PUSH HL
         POP HL
         RET
 
-; HL -> 24 colour bytes, one per 8-line band
+; ---------------------------------------------------------------------------
+; SETCOLTAB - Set every 8-line band to the colours in a table.
+;   In:   HL -> one colour per band (NBANDS bytes)
+;   Uses: all
+; ---------------------------------------------------------------------------
 SETCOLTAB:
         LD B,0
 SCT1:   LD A,(HL)
@@ -3595,36 +4273,46 @@ SCT1:   LD A,(HL)
 ; ===========================================================================
 ;  DATA
 ; ===========================================================================
-; object scripts: (pen-up flag, across 0..8, extra depth 0..7)
+; ---- object scripts (see DRAWOBJ) ------------------------------------------
+; M a,d = move to, L a,d = line to: across position a (0-8 eighths of the
+; lane), extra depth d (0-4 deeper, 5-7 = 1-3 outside the rim). $FF ends.
 M       MACRO a,d
         DB $80+a*8+d
         ENDM
 L       MACRO a,d
         DB a*8+d
         ENDM
+; bowtie mid-flip: squeezed against the right edge / opened out from the left
 SC_FLIPR: M 5,0 : L 8,2 : L 8,0 : L 5,2 : L 5,0 : DB $FF
 SC_FLIPL: M 3,0 : L 0,2 : L 0,0 : L 3,2 : L 3,0 : DB $FF
 SC_DRILL: M 2,2 : L 4,0 : L 6,2 : M 4,0 : L 4,3 : DB $FF
 SC_ROLL:  M 2,0 : L 6,0 : L 8,1 : L 6,2 : L 2,2 : L 0,1 : L 2,0 : DB $FF
 SC_SPRK:  M 2,0 : L 6,2 : M 6,0 : L 2,2 : M 4,0 : L 4,2 : DB $FF
 SC_SPARK: M 4,4 : L 2,3 : L 6,2 : L 2,1 : L 4,0 : DB $FF
+; script for each enemy type 1-6 (DRAWENT)
 SCRTAB:   DW SC_FLIP,SC_TANK,SC_BUL,SC_DRILL,SC_ROLL,SC_SPRK
+; the claw: prongs from the rim out to tips 3 steps outside, with a cross-bar
 SC_CLAW:  M 1,0 : L 0,7 : L 4,5 : L 8,7 : L 7,0 : M 2,6 : L 4,7 : L 6,6 : DB $FF
 SC_FLIP:  M 1,0 : L 7,2 : L 7,0 : L 1,2 : L 1,0 : DB $FF
 SC_TANK:  M 4,0 : L 7,1 : L 4,2 : L 1,1 : L 4,0 : L 4,2 : DB $FF
 SC_BUL:   M 3,0 : L 5,1 : M 5,0 : L 3,1 : DB $FF
 
+; explosion: 8 line ends as signed x,y offsets from the claw
 BURSTTAB: DB 0,-22, 15,-15, 22,0, 15,15, 0,22, -15,15, -22,0, -15,-15
 
 ; ink colour for each cycle of 16 levels (Chroma81 colour numbers)
 COLTAB:   DB 9,10,14,13,12,11,15,9
 
+; band colours (one per 8-line band) for the title and instructions screens
 TITLECOL: DB 10,14,12,13,9,11,15,15,15,15,15,15,15,14,14,14,13,13,14,12,12,15
 INSTCOL:  DB 13,13,13,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,14
 
+; ---- strings (ASCII, 0-terminated, printed with PRINT) ---------------------
 S_TITLE:  DB "ZEMPEST",0
+; title positions x,y: drawn three times, offset by a pixel, for bold lines
 TPOS:     DB 28,12, 29,12, 28,13, 0
 S_PRESS:  DB "PRESS SPACE TO PLAY",0
+; title menu: y, x, scale y, scale x, text (PRINTLIST)
 S_INST:   DB 56,38,2,2,"I  INSTRUCTIONS",0
           DB 78,62,2,2,"S  SETTINGS",0
           DB 168,68,1,1,"(C) 2026 SIMON ROUND",0
@@ -3637,7 +4325,7 @@ S_SCORE:  DB "SCORE ",0
 S_NEWHI:  DB "NEW HIGH SCORE!",0
 S_LEVEL:  DB "LEVEL ",0
 
-; ---- settings ----
+; ---- settings (stay set until the game is reloaded) ------------------------
 SET_SPD:  DB 2                  ; 0 very slow .. 4 very fast
 SET_ENM:  DB 1                  ; 0 fewer, 1 normal, 2 more
 SET_LIV:  DB 3                  ; 1..9
@@ -3646,11 +4334,12 @@ SET_FIRE: DB 2                  ; 0 off, 1 low, 2 normal, 3 high
 SET_REP:  DB 1                  ; key repeat 0 slow, 1 normal, 2 fast
 SET_POS:  DB 6                  ; picture position 0..14
 SET_HZ:   DB 0                  ; 0 = 50 Hz, 1 = 60 Hz
-REPTAB:   DB 32,20, 24,14, 18,9 ; key repeat delay, rate (frames)
-RDELAY:   DB 24
-RRATE:    DB 14
-BULSPD:   DW $0500
-LASTKC:   DB $FF
+REPTAB:   DB 32,20, 24,14, 18,9 ; key repeat delay, rate (frames) for slow/normal/fast
+RDELAY:   DB 24                 ; current key repeat delay (frames)
+RRATE:    DB 14                 ; current key repeat rate (frames)
+BULSPD:   DW $0500              ; enemy bullet speed (8.8), set per level
+LASTKC:   DB $FF                ; last key code on menu screens (new presses only)
+; value names for each setting (0 = shown as a number instead)
 VALTABS:  DW V_SPD,V_ENM,0,0,V_FIRE,V_REP,0,V_HZ
 V_HZ:     DW S_50,S_60
 S_50:     DB "50HZ",0
@@ -3681,19 +4370,22 @@ S_SETLIST:
           DB 135,8,2,2,"8 TV",0
           DB 168,29,1,1,"PRESS 1-8 TO CHANGE  S TO RETURN",0
           DB $FF
+; band colours for the settings screen
 SETCOL:   DB 13,13,13,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,14
 
-; colours: flipper red, tanker magenta, enemy bullet white (claw is yellow)
-ENEMYCOL: DB 10,11,15,13,12,15,15     ; bowtie, carrier, bullet, driller, roller, sparker x2
-COLDIRTY: DB 0
-COLTICK:  DB 0
-NPAINT:   DB 0
-BX0:      DB 0              ; box: BX0,BY0,BX1,BY1 adjacent
-BY0:      DB 0
+; ---- object colours (Chroma81 colour numbers: +8 = bright) ----------------
+; look types 1-7: bowtie red, carrier magenta, bullet white, driller cyan,
+; roller green, sparker white, sparking sparker white (the claw is yellow)
+ENEMYCOL: DB 10,11,15,13,12,15,15
+COLDIRTY: DB 0                  ; something was redrawn: repaint colours
+COLTICK:  DB 0                  ; repaint on odd updates only
+NPAINT:   DB 0                  ; boxes in PAINTL
+BX0:      DB 0                  ; box being built: BX0,BY0,BX1,BY1 adjacent
+BY0:      DB 0                  ; (pixels while building, cells after PAINTBOX)
 BX1:      DB 0
 BY1:      DB 0
-BTMP:     DB 0,0
-FCOL:     DB 0
+BTMP:     DB 0,0                ; EBOX: last depth
+FCOL:     DB 0                  ; FILLBOX colour
 
 S_ZAP:    DB "ZAP ",0
 S_LEFT:   DB "LEFT ",0
@@ -3701,99 +4393,108 @@ S_DEMO:   DB "DEMO",0
 S_BONUS:  DB "BONUS ",0
 S_PAUSED: DB "PAUSED",0
 S_IFOOT:  DB "SPACE NEXT PAGE  I RETURN  PAGE ",0
-; sound effects: AY register, value ... $FF
-DRILLPROB: DB 0                  ; these follow TANKPROB in SPAWN order
-ROLLPROB: DB 0
-SPARKPROB: DB 0
-ZAPS:     DB 2
-PREVZAP:  DB 0
-DEMO:     DB 0
-DEMOT:    DW 0
-DEMOTAP:  DB 0
-IDLE:     DB 0
-IPAGE:    DB 0
-TGTPTR:   DW 0
-DLN:      DB 0
-DIVEZ:    DB 0
-BDEPTH:   DB 0
-BONUSB:   DB 0,0,0
 
-; ---- variables ----
-TX:     DB 0                    ; text position (TX,TY adjacent)
-TY:     DB 0
-TSX:    DB 1                    ; text scale (TSX,TSY adjacent)
-TSY:    DB 1
-NX:     DB 0
-CURX:   DB 0
+; ---- game state -------------------------------------------------------------
+DRILLPROB: DB 0                 ; chances out of 256 for each new enemy; SPAWN
+ROLLPROB: DB 0                  ; reads them in order after TANKPROB
+SPARKPROB: DB 0
+ZAPS:     DB 2                  ; zapper uses left on this web
+PREVZAP:  DB 0                  ; zapper key last update (new presses only)
+DEMO:     DB 0                  ; 1 = demo playing
+DEMOT:    DW 0                  ; FRAMES value at which the demo ends
+DEMOTAP:  DB 0                  ; demo: alternates tap / release
+IDLE:     DB 0                  ; title blinks without a key (starts the demo)
+IPAGE:    DB 0                  ; instructions page 0-2
+TGTPTR:   DW 0                  ; TARGET: record of the enemy nearest the rim
+DLN:      DB 0                  ; DRAWENT: lane
+DIVEZ:    DB 0                  ; dive depth 0-255
+BDEPTH:   DB 0                  ; explosion depth step
+BONUSB:   DB 0,0,0              ; web bonus, BCD (most significant first)
+
+; ---- drawing and text work variables ---------------------------------------
+TX:     DB 0                    ; text position x  } TX,TY adjacent
+TY:     DB 0                    ; text position y  }
+TSX:    DB 1                    ; text scale x     } TSX,TSY adjacent
+TSY:    DB 1                    ; text scale y     }
+NX:     DB 0                    ; PCHAR: next point x
+CURX:   DB 0                    ; current point for LINETO
 CURY:   DB 0
 LX0:    DB 0                    ; line endpoints: LX0,LY0,LX1,LY1 adjacent
 LY0:    DB 0
 LX1:    DB 0
 LY1:    DB 0
-DX:     DB 0
+DX:     DB 0                    ; LINE: |dx|, |dy|
 DY:     DB 0
-OBYTE:  DB 0
-OF:     DB 0
-OK:     DB 0
-OX0:    DB 0
+OBYTE:  DB 0                    ; DRAWOBJ / PCHAR: current script or glyph byte
+OF:     DB 0                    ; DRAWOBJ: across position of the current point
+OK:     DB 0                    ; DOOUT: outward step k (1-3)
+OX0:    DB 0                    ; DOOUT: rim point x, y
 OY0:    DB 0
-OLANE:  DB 0
-OD:     DB 0
-LPF:    DB 0
-LSH:    DB 0
-LPX:    DB 0
-PE0:    DW 0
-PC0:    DW 0
-PE1:    DW 0                    ; PE0, PC0, PE1 must stay adjacent (SELPT)
-CPT:    DB 0,0
-EDGEBUF: DS 4,0
-PFRAC:  DB 0
-MC:     DB 0
-PS:     DB 0
-PPTR:   DW 0
-DPTR:   DW 0
-RIMPTR: DW 0
-CLOSED: DB 1
-VX:     DB 128
+OLANE:  DB 0                    ; DRAWOBJ: lane
+OD:     DB 0                    ; DRAWOBJ: base depth step
+LPF:    DB 0                    ; LANEPT: across position
+LSH:    DB 0                    ; LANEPT: shift for SLERP
+LPX:    DB 0                    ; LANEPT: result x
+PE0:    DW 0                    ; LANEPT: left edge point
+PC0:    DW 0                    ;         lane centre point
+PE1:    DW 0                    ;         right edge point (PE0,PC0,PE1 adjacent)
+CPT:    DB 0,0                  ; MIDPT result
+EDGEBUF: DS 4,0                 ; PTADDR: interpolated pair of edge points
+PFRAC:  DB 0                    ; PTADDR: depth step within 4 (0 = stored)
+MC:     DB 0                    ; SETUPSHAPE: mirror constant c
+
+; ---- web (set by SETUPSHAPE) ---------------------------------------------------
+PS:     DB 0                    ; scale being projected (DSCALE entry)
+PPTR:   DW 0                    ; PROJ write pointer
+DPTR:   DW 0                    ; DSCALE read pointer
+RIMPTR: DW 0                    ; rim points being projected
+CLOSED: DB 1                    ; 1 = closed web (lanes wrap round)
+VX:     DB 128                  ; vanishing point
 VY:     DB 96
-PSTART: DB 0
-PLANE:  DB 0
-PDLANE: DB $FF
-PDEAD:  DB 0
-KEYS:   DB 0
-MOVECOOL: DB 0
-PREVDIR: DB 0
-REPF:   DB 0
-FIRECOOL: DB 0
-LEVEL:  DB 0
+PSTART: DB 0                    ; claw's start lane
+
+; ---- player and game -----------------------------------------------------------
+PLANE:  DB 0                    ; claw lane
+PDLANE: DB $FF                  ; claw lane drawn ($FF = not drawn)
+PDEAD:  DB 0                    ; 1 = caught this update
+KEYS:   DB 0                    ; this update's keys (GETKEYS format)
+MOVECOOL: DB 0                  ; (unused, kept for layout)
+PREVDIR: DB 0                   ; direction keys last update
+REPF:   DB 0                    ; FRAMES value of the next key repeat
+FIRECOOL: DB 0                  ; updates before the next shot
+LEVEL:  DB 0                    ; level, 0 based (web = LEVEL and 15)
 LIVES:  DB 3
-SCORE:  DB 0,0,0
-HISCORE: DB 0,0,0
-NEXTBON: DB 2
-HUDDIRTY: DB 0
-ESPEED: DW $0150
-FLIPINT: DB 40
-SPAWNINT: DB 30
-TANKPROB: DB 0
-FIREPROB: DB 2
-CRAWLINT: DB 8
-SPAWNLEFT: DB 0
-SPAWNTIM: DB 0
-SPZ:    DB 0
-TUBECOL: DB 9
-LASTF:  DB 0
-RSEED:  DW $ACE1
-BLINK:  DB 0
-TICKCNT: DW 0
-FESIZE: DB 0
-FEOFF:  DB 0
-FENONE: DB 0
-COP:    DW 0
-COCNT:  DB 0
-CLANE:  DB 0
-CLO:    DB 0
-CHI:    DB 0
-BCX:    DW 0
+SCORE:  DB 0,0,0                ; BCD, most significant byte first
+HISCORE: DB 0,0,0               ; BCD
+NEXTBON: DB 2                   ; next extra life, BCD ten-thousands
+HUDDIRTY: DB 0                  ; bit 0 = score/left, bit 1 = whole score line
+
+; ---- this level's difficulty (SETUPLEVEL) -----------------------------------
+ESPEED: DW $0150                ; enemy climb speed (8.8 depth units per update)
+FLIPINT: DB 40                  ; updates between bowtie flips (+ random)
+SPAWNINT: DB 30                 ; updates between new enemies (+ random)
+TANKPROB: DB 0                  ; carrier chance /256 (then DRILLPROB...)
+FIREPROB: DB 2                  ; bowtie fire chance /256 per update
+CRAWLINT: DB 8                  ; updates per lane when crawling on the rim
+SPAWNLEFT: DB 0                 ; enemies still to come on this web
+SPAWNTIM: DB 0                  ; updates until the next enemy
+SPZ:    DB 0                    ; SPAWNE: depth of the new enemy
+TUBECOL: DB 9                   ; web colour for this level
+
+; ---- timing, random and loop work variables ---------------------------------
+LASTF:  DB 0                    ; FRAMES at the last game update (WAITF)
+RSEED:  DW $ACE1                ; random number seed
+BLINK:  DB 0                    ; title: PRESS SPACE drawn or not
+TICKCNT: DW 0                   ; -DTICKS builds: game updates counted
+FESIZE: DB 0                    ; FOREACH: record size
+FEOFF:  DB 0                    ; FOREACH: offset of the drawn byte } adjacent
+FENONE: DB 0                    ; FOREACH: value meaning "not drawn" }
+COP:    DW 0                    ; COLLIDE: shot record pointer
+COCNT:  DB 0                    ; COLLIDE: shots left to check
+CLANE:  DB 0                    ; COLLIDE: shot lane
+CLO:    DB 0                    ; COLLIDE: depth window low
+CHI:    DB 0                    ; COLLIDE: depth window high
+BCX:    DW 0                    ; BURST: centre (x in low byte, y in high byte)
 
         INCLUDE "wrx.inc"
         INCLUDE "shapes.inc"
@@ -3801,17 +4502,20 @@ BCX:    DW 0
         INCLUDE "text.inc"
         INCLUDE "ptail.inc"
 
-PROJ    EQU last+4    ; 17 x 32 projected points (1088 bytes)
+; ---- memory above the program (not saved in the .P file) ---------------------
+; PROJ: the web projected at depths 0,4,8..32: 9 rows of 17 points (x,y).
+PROJ    EQU last+4
         ASSERT PROJ+306 <= HSCR
-; uninitialised work areas, between the line table and the stack
+; uninitialised work areas, between the line table and the stack (BSSSIZE
+; bytes; wrx.inc places LTAB below them)
 BSS     EQU LTAB+SCRH*2
-ENEMY   EQU BSS
-SHOTS   EQU ENEMY+MAXE*ESIZE
-PAINTL  EQU SHOTS+MAXS*SSIZE
-CBUF    EQU PAINTL+36
-NUMBUF  EQU CBUF+10
-SPINE   EQU NUMBUF+8
-DSPINE  EQU SPINE+16
+ENEMY   EQU BSS                 ; MAXE enemy records
+SHOTS   EQU ENEMY+MAXE*ESIZE    ; MAXS shot records
+PAINTL  EQU SHOTS+MAXS*SSIZE    ; up to 9 colour boxes painted (cells x0,y0,x1,y1)
+CBUF    EQU PAINTL+36           ; FOREACH: the record being processed
+NUMBUF  EQU CBUF+10             ; digits for printing numbers
+SPINE   EQU NUMBUF+8            ; spine top depth per lane (255 = no spine)
+DSPINE  EQU SPINE+16            ; spine top depth step drawn ($FF = none)
 BSSEND  EQU DSPINE+16
         ASSERT BSSEND <= BSSTOP
         DISPLAY "free bytes below bitmap: ",/D,HSCR-(PROJ+306)

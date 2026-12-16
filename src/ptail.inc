@@ -1,5 +1,17 @@
-; end of REM line, line 2 copyright REM, autorun line 10 (RAND USR 16514),
-; display file, variables
+; ===========================================================================
+;  PTAIL.INC - the end of the .P file.
+;  Part of ZEMPEST.  (C) 2026 SIMON ROUND.  MIT licence.
+;
+;  Closes the REM of line 1 (the machine code), then:
+;    line 2   REM (C) 2026 SIMON ROUND - THEDYSK AT GMAIL.COM  (ZX81 codes)
+;    line 10  RAND USR 16514  (NXTLIN points here: runs after loading)
+;    dfile    a collapsed display file: 25 newlines
+;    vars     the end-of-variables marker
+;    last     the end of the file (the .P is saved from $4009 to here)
+;  ZX81 BASIC line format: line number (2 bytes, high first), length (2
+;  bytes, low first), tokens, $76 newline. Numbers are written as text
+;  followed by $7E and the 5-byte floating point value.
+; ===========================================================================
         DB $76
 line1end:
 lineC:  DB 0,2

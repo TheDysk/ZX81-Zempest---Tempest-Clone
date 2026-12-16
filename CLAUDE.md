@@ -30,6 +30,10 @@ sjasmplus zempest.asm      # -> zempest.p (autorunning .P file)
 
 ## Files
 
+`SOURCE_GUIDE.md` explains the code and indexes every routine. Every routine in
+`zempest.asm` / `wrx.inc` has a header (purpose, In, Out, Uses); keep these up to
+date when changing code. Comment-only edits must leave `zempest.p` byte-identical.
+
 | File | Contents |
 |---|---|
 | `zempest.asm` | All game code and data. Includes the files below. |
