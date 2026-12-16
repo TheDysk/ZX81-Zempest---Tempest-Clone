@@ -1,5 +1,5 @@
 ; ---------------------------------------------------------------------------
-; WRX true hi-res display driver (256 x 192) with optional Chroma81 colour.
+; WRX true hi-res display driver (256 x 176) with optional Chroma81 colour.
 ;
 ; Each scan line runs exactly 207 T-states. Every 8-line band has its own
 ; line buffer (LBUF) so that, when a Chroma81 is fitted in attribute mode,
@@ -7,13 +7,17 @@
 ; The line buffer address for each line is fetched with RET from a table
 ; (SP is pointed at the table for the duration of the picture).
 ; ---------------------------------------------------------------------------
-HSCR    EQU $6200               ; 6144 byte bitmap ($6200-$79FF)
-LBUFS   EQU $7A00               ; 24 line buffers x 36 bytes ($7A00-$7D5F)
+SCRH    EQU 176                 ; picture lines
+NBANDS  EQU SCRH/8              ; 8-line colour bands / line buffers
 LSTRIDE EQU 36
-LTAB    EQU $7D60               ; 192 return addresses ($7D60-$7EDF)
+; memory is laid out down from the top of 16K: stack, work areas (BSS,
+; defined in zempest.asm), line table, line buffers, bitmap
+BSSTOP  EQU $7FB4               ; stack gets $7FB4-$7FFE (measured use: 44 bytes)
+LTAB    EQU BSSTOP-BSSSIZE-SCRH*2       ; one return address per line
+LBUFS   EQU LTAB-NBANDS*LSTRIDE         ; line buffers
+HSCR    EQU (LBUFS-SCRH*32)&$FFE0       ; bitmap, rows 32-byte aligned
 ATTR    EQU LBUFS+$8000+2       ; Chroma81 attributes for band 0, column 0
 
-HDELAY  EQU 4                   ; horizontal centring delay
 
 ; ---- display routine: entered from the ROM NMI handler via JP (IX) ----
 HR:     LD (SAVESP),SP
@@ -21,11 +25,24 @@ HR:     LD (SAVESP),SP
         LD HL,HSCR
         LD DE,32
         LD IX,HRRET
-        LD B,HDELAY
+        LD B,2
 HRD:    DJNZ HRD
+HRJP:   JP HRSLE-6              ; picture position: jump into the NOP run
+        NOP                     ; (settings move the target; 4 T = 8 pixels)
         NOP
         NOP
-        LD B,192
+        NOP
+        NOP
+        NOP
+        NOP
+        NOP
+        NOP
+        NOP
+        NOP
+        NOP
+        NOP
+        NOP
+HRSLE:  LD B,SCRH
 HR1:    LD A,H                  ; 4
         LD I,A                  ; 9   I = bitmap high byte
         LD A,L                  ; 4
@@ -62,7 +79,7 @@ WI0:    LD A,(CHROMA)
         XOR A                   ; plain NOPs: ink/paper from Chroma81 attributes
 WI1:    LD (NOPB),A
         LD HL,LBUFS
-        LD C,24
+        LD C,NBANDS
 WI2:    LD (HL),$ED
         INC HL
         LD (HL),$4F
@@ -83,7 +100,7 @@ WI3:    LD (HL),A
         ; line table
         LD HL,LTAB
         LD DE,LBUFS+$8000
-        LD C,24
+        LD C,NBANDS
 WI4:    LD B,8
 WI5:    LD (HL),E
         INC HL
@@ -104,7 +121,7 @@ NOPB:   DB 0
 
 ; ---- set every band to ink colour A (paper black) ----
 SETALL: LD B,0
-        LD C,24
+        LD C,NBANDS
         JP SETBANDS
 
 ; ---- set bands B..B+C-1 to ink colour A ----

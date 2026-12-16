@@ -19,10 +19,16 @@ START:  JP MAIN
 K_S     EQU 9                   ; KEYCODE values (row*8 + column)
 K_1     EQU 24
 K_6     EQU 36
+K_H     EQU 52
+K_Q     EQU 16
+K_I     EQU 42
+K_SPC   EQU 56
+DEMOLEN EQU 2250                ; demo length in frames (45 s at 50 Hz)
 MAXE    EQU 8                   ; enemy slots
-ESIZE   EQU 8
+ESIZE   EQU 10
 MAXS    EQU 6                   ; player shot slots
 SSIZE   EQU 5
+BSSSIZE EQU MAXE*ESIZE+MAXS*SSIZE+36+10+8+16+16   ; work areas at the top of RAM
 
 ; enemy record (copied to CBUF while processed)
 CE_TYPE  EQU CBUF+0             ; 0 free, 1 flipper, 2 tanker, 3 enemy bullet
@@ -33,6 +39,8 @@ CE_TIM   EQU CBUF+4
 CE_DTYPE EQU CBUF+5             ; what is currently drawn (type, lane, depth)
 CE_DLANE EQU CBUF+6
 CE_DD    EQU CBUF+7
+CE_FLIP  EQU CBUF+8             ; flipper flip phase / other per-type state
+CE_DFLIP EQU CBUF+9             ; drawn flip phase
 ; player shot record
 CS_ACT   EQU CBUF+0
 CS_LANE  EQU CBUF+1
@@ -41,8 +49,9 @@ CS_DD    EQU CBUF+3             ; drawn depth index, $FF = not drawn
 CS_DLANE EQU CBUF+4
 
 ; ---------------------------------------------------------------------------
-MAIN:   LD SP,$7FF8
+MAIN:   LD SP,$7FFE
         CALL WRXINIT
+        CALL APPLYSET
         CALL CLS
         CALL WRXON
         LD HL,0
@@ -50,25 +59,31 @@ MAIN:   LD SP,$7FF8
         LD (HISCORE+1),HL
 
 ; ======================= TITLE SCREEN =======================
-TITLE:  CALL CLS
+TITLE:  XOR A
+        LD (DEMO),A
+        CALL CLS
         LD HL,TITLECOL
         CALL SETCOLTAB
         CALL SETOR
         ; big bold title
         LD HL,$0405             ; TSY=4, TSX=5
         LD (TSX),HL
-        LD HL,$0C1C             ; TY=12 TX=28
+        LD DE,TPOS              ; drawn three times, offset, for bold lines
+TI0:    LD A,(DE)
+        OR A
+        JR Z,TI0b
+        LD L,A
+        INC DE
+        LD A,(DE)
+        LD H,A
+        INC DE
         LD (TX),HL
+        PUSH DE
         LD HL,S_TITLE
         CALL PRINT
-        LD HL,$0C1D
-        LD (TX),HL
-        LD HL,S_TITLE
-        CALL PRINT
-        LD HL,$0D1C
-        LD (TX),HL
-        LD HL,S_TITLE
-        CALL PRINT
+        POP DE
+        JR TI0
+TI0b:
         ; rule lines
         LD HL,$2A14             ; (20,42)
         LD DE,$2AEC             ; (236,42)
@@ -83,7 +98,7 @@ TITLE:  CALL CLS
         CALL PRINTLIST
         LD HL,$0101
         LD (TSX),HL
-        LD HL,$A453             ; y=164 x=83
+        LD HL,$9053             ; y=144 x=83
         LD (TX),HL
         LD HL,S_HI
         CALL PRINT
@@ -91,12 +106,12 @@ TITLE:  CALL CLS
         CALL BCDSTR
         LD HL,NUMBUF
         CALL PRINT
-        LD HL,$AE2F             ; y=174 x=47
+        LD HL,$9C53             ; y=156 x=83
         LD DE,S_COL
         LD A,(CHROMA)
         OR A
         JR NZ,TI1
-        LD HL,$AE3E             ; y=174 x=62
+        LD HL,$9C62             ; y=156 x=98
         LD DE,S_MONO
 TI1:    LD (TX),HL
         EX DE,HL
@@ -108,25 +123,35 @@ TW0:    CALL GETKEYS
         JR NZ,TW0
         LD A,1
         LD (BLINK),A
-TW1:    LD B,22
-TW2:    PUSH BC
+        XOR A
+        LD (IDLE),A
+TW1:    LD HL,IDLE           ; about 20 seconds untouched: play the demo
+        INC (HL)
+        LD A,(HL)
+        CP 45
+        JP NC,DEMOGO
+        LD B,22
+TW2:    PUSH BC                 ; (GETKEYS and KEYCODE use BC)
         LD B,1
         CALL DELAYF
-        POP BC
         CALL GETKEYS
         AND 1
-        JR NZ,NEWGAME
+        JR NZ,TWGO
         CALL KEYCODE
+        POP BC
         CP K_S
         JP Z,SETTINGS
+        CP K_I
+        JP Z,INSTR
         DJNZ TW2
         LD HL,$0202
         LD (TSX),HL
-        LD HL,$7A0E
+        LD HL,$6E0E             ; y=110 x=14
         LD (TX),HL
         LD HL,S_PRESS
         CALL PRINT
         JR TW1
+TWGO:   POP BC
 
 ; ======================= NEW GAME =======================
 NEWGAME:
@@ -136,6 +161,8 @@ NEWGAME:
         JR NZ,NG1
         INC HL
 NG1:    LD (RSEED),HL
+        XOR A
+        LD (DEMO),A
         LD A,(SET_WEB)
         IFDEF STARTLV
         LD A,STARTLV
@@ -149,6 +176,9 @@ NG1:    LD (RSEED),HL
         LD (LIVES),A
         LD A,2
         LD (NEXTBON),A          ; BCD: extra life at 20000
+NG2:    XOR A
+        LD (BONUSB+1),A
+        LD (BONUSB+2),A
 
 NEXTLEVEL:
         CALL SETUPLEVEL
@@ -158,7 +188,7 @@ RESTART:
         CALL CLS
         LD A,(TUBECOL)
         LD B,1
-        LD C,23
+        LD C,NBANDS-1
         CALL SETBANDS
         XOR A
         LD (NPAINT),A
@@ -170,6 +200,11 @@ RESTART:
         LD (PLANE),A
         LD A,$FF
         LD (PDLANE),A
+        LD HL,DSPINE            ; spines need drawing again
+        LD B,16
+RS1:    LD (HL),A
+        INC HL
+        DJNZ RS1
         XOR A
         LD (PDEAD),A
         LD (MOVECOOL),A
@@ -177,7 +212,7 @@ RESTART:
         LD (FIRECOOL),A
         LD A,3
         LD (HUDDIRTY),A
-        LD A,40
+        LD A,24
         LD (SPAWNTIM),A
         LD A,(FRAMES)
         LD (LASTF),A
@@ -190,7 +225,24 @@ GAMELOOP:
         INC HL
         LD (TICKCNT),HL
         ENDIF
-        CALL INPUT
+        LD A,(DEMO)
+        OR A
+        JR Z,GLK
+        LD A,(LAST_K+1)         ; demo: any key ends it
+        INC A
+        JP NZ,ENDDEMO
+        LD HL,(FRAMES)          ; FRAMES counts down; stop when it passes DEMOT
+        LD DE,(DEMOT)
+        OR A
+        SBC HL,DE
+        JP C,ENDDEMO
+        JR GLGO
+GLK:    CALL KEYCODE
+        CP K_H
+        CALL Z,PAUSE
+        CP K_Q
+        JP Z,GAMEOVER
+GLGO:   CALL INPUT
         LD HL,SHOTS
         LD BC,MAXS*256+SSIZE
         LD DE,UDS1
@@ -201,6 +253,7 @@ GAMELOOP:
         LD DE,UDE1
         CALL FOREACH
         CALL SPAWN
+        CALL DRAWSPINES
         CALL DRAWCLAW
         CALL COLOURS
         CALL BONUSCHK
@@ -222,10 +275,38 @@ GL1:    LD A,(HL)
         LD DE,ESIZE
         ADD HL,DE
         DJNZ GL1
-        ; ---- level cleared ----
+        ; ---- level cleared: dive to the next web ----
         CALL WARP
-        LD DE,$0000
-        LD A,(LEVEL)
+        JR NC,LVB
+        LD A,(DEMO)
+        OR A
+        JR NZ,LVN
+        LD HL,LIVES             ; caught on a spine
+        DEC (HL)
+        JP Z,GAMEOVER
+        JR LVN
+LVB:    LD A,(LEVEL)            ; web bonus: 250 per web number, max 5000
+        INC A
+        CP 20
+        JR C,LVB1
+        LD A,20
+LVB1:   LD B,A
+        LD DE,0
+LVB2:   LD A,E
+        ADD A,$50
+        DAA
+        LD E,A
+        LD A,D
+        ADC A,$02
+        DAA
+        LD D,A
+        DJNZ LVB2
+        LD A,D
+        LD (BONUSB+1),A
+        LD A,E
+        LD (BONUSB+2),A
+        CALL ADDSC
+LVN:    LD A,(LEVEL)
         INC A
         CP 99
         JR C,LV1
@@ -234,16 +315,18 @@ LV1:    LD (LEVEL),A
         JP NEXTLEVEL
 
 ; ---- player caught ----
-DIED:   CALL BURST
+DIED:   XOR A
+        LD (BDEPTH),A
+        CALL BURST
         ; enemies still alive come back later
         LD HL,ENEMY
         LD B,MAXE
         LD C,0
 DI1:    LD A,(HL)
-        CP 1
-        JR Z,DI2
-        CP 2
-        JR NZ,DI3
+        OR A
+        JR Z,DI3
+        CP 3
+        JR Z,DI3
 DI2:    INC C
 DI3:    LD DE,ESIZE
         ADD HL,DE
@@ -251,12 +334,18 @@ DI3:    LD DE,ESIZE
         LD A,(SPAWNLEFT)
         ADD A,C
         LD (SPAWNLEFT),A
+        LD A,(DEMO)             ; the demo never runs out of lives
+        OR A
+        JP NZ,RESTART
         LD HL,LIVES
         DEC (HL)
         JP NZ,RESTART
 
 ; ======================= GAME OVER =======================
 GAMEOVER:
+        LD A,(DEMO)
+        OR A
+        JP NZ,ENDDEMO
         CALL CLS
         LD A,10
         CALL SETALL
@@ -305,6 +394,82 @@ GO3:    CALL SETXOR
 
 
 ; ===========================================================================
+;  INSTRUCTIONS  (I from the title; SPACE for the next page; I to return)
+; ===========================================================================
+INSTR:  XOR A
+        LD (IPAGE),A
+IP0:    CALL CLS
+        LD HL,INSTCOL
+        CALL SETCOLTAB
+        CALL SETOR
+        LD A,(IPAGE)
+        ADD A,A
+        LD E,A
+        LD D,0
+        LD HL,PAGES
+        ADD HL,DE
+        LD E,(HL)
+        INC HL
+        LD D,(HL)
+        EX DE,HL
+        LD A,(HL)               ; heading x
+        INC HL
+        LD (TX),A
+        LD A,4
+        LD (TY),A
+        LD DE,$0303
+        LD (TSX),DE
+        CALL PRINT
+        INC HL
+        LD DE,$0101
+        LD (TSX),DE
+        LD A,30
+        LD (TY),A
+IP1:    LD A,(HL)               ; body lines until $FF
+        CP $FF
+        JR Z,IP2
+        LD A,4
+        LD (TX),A
+        CALL PRINT
+        INC HL
+        LD A,(TY)
+        ADD A,10
+        LD (TY),A
+        JR IP1
+IP2:    LD HL,$A804             ; y=168 x=4
+        LD (TX),HL
+        LD HL,S_IFOOT
+        CALL PRINT
+        LD A,(IPAGE)
+        ADD A,'1'
+        CALL PCHAR
+        LD A,'/'
+        CALL PCHAR
+        LD A,'3'
+        CALL PCHAR
+        CALL SETXOR
+        LD A,$FF
+        LD (LASTKC),A
+IP3:    LD B,1
+        CALL DELAYF
+        CALL KEYCODE
+        LD HL,LASTKC
+        CP (HL)
+        JR Z,IP3
+        LD (HL),A
+        CP K_I
+        JP Z,TITLE
+        CP K_SPC
+        JR NZ,IP3
+        LD A,(IPAGE)
+        INC A
+        CP 3
+        JR C,IP4
+        XOR A
+IP4:    LD (IPAGE),A
+        JP IP0
+
+; ===========================================================================
 ;  SETTINGS SCREEN  (S from the title screen; S again to return)
 ; ===========================================================================
 SETTINGS:
@@ -312,21 +477,21 @@ SETTINGS:
         LD HL,SETCOL
         CALL SETCOLTAB
         CALL SETOR
-        LD HL,$0404
+        LD HL,$0304
         LD (TSX),HL
-        LD HL,$0624             ; y=6 x=36
+        LD HL,$0824             ; y=8 x=36
         LD (TX),HL
         LD HL,S_SETTINGS
         CALL PRINT
         LD HL,S_SETLIST
         CALL PRINTLIST
         LD B,0
-SEW0:    PUSH BC
+SEW0:   PUSH BC
         CALL DRAWVAL
         POP BC
         INC B
         LD A,B
-        CP 6
+        CP 8
         JR NZ,SEW0
         CALL SETXOR
         LD A,$FF
@@ -340,15 +505,19 @@ SEWLP:   LD B,1
         LD (HL),A
         CP K_S
         JP Z,TITLE
-        LD B,5
-        CP K_6
-        JR Z,SEW1
-        SUB K_1
+        SUB 24                  ; keys 1-5 = codes 24-28
         JR C,SEWLP
         CP 5
+        JR C,SEW1
+        SUB 9                   ; keys 9,8,7,6 = codes 33-36
+        JR C,SEWLP
+        JR Z,SEWLP              ; (9 is not used)
+        CP 4
         JR NC,SEWLP
-        LD B,A                  ; B = setting 0..5
-SEW1:    PUSH BC
+        NEG
+        ADD A,8                 ; 9->8, 8->7, 7->6, 6->5
+SEW1:   LD B,A
+        PUSH BC
         CALL NEXTSET
         POP BC
         CALL DRAWVAL
@@ -396,6 +565,19 @@ APPLYSET:
         INC HL
         LD A,(HL)
         LD (RRATE),A
+        LD A,(SET_POS)          ; picture position: jump into the NOP run in HR
+        LD E,A
+        LD D,0
+        LD HL,HRSLE
+        OR A
+        SBC HL,DE
+        LD (HRJP+1),HL
+        LD A,(SET_HZ)           ; 50 / 60 Hz margins
+        OR A
+        LD A,55+(192-SCRH)/2
+        JR Z,AS1
+        LD A,31+(192-SCRH)/2
+AS1:    LD (MARGIN),A
         RET
 
 ; redraw the value of setting B
@@ -403,18 +585,17 @@ DRAWVAL:
         LD A,B
         ADD A,A
         ADD A,A
-        LD C,A
         ADD A,A
         ADD A,A
-        ADD A,C                 ; *20
-        ADD A,44
+        SUB B                   ; *15
+        ADD A,30
         LD (TY),A
         ; clear x 160..255 for 16 rows
         PUSH BC
         LD E,A
         LD D,160
         CALL PIXADDR
-        LD C,16
+        LD C,15
 DV1:    PUSH HL
         LD B,12
 DV2:    LD (HL),0
@@ -436,6 +617,8 @@ DV2:    LD (HL),0
         JR Z,DVLIV
         CP 3
         JR Z,DVWEB
+        CP 6
+        JR Z,DVPOS
         ; text value from a table: index = setting value
         LD E,A
         LD D,0
@@ -468,8 +651,10 @@ DVP:    CALL PRINT
         JP SETXOR
 DVWEB:  LD A,(SET_WEB)
         INC A
-        CALL PRDEC2
+DVW1:   CALL PRDEC2
         JP SETXOR
+DVPOS:  LD A,(SET_POS)
+        JR DVW1
 
 ; HL = HL * (speed factor)/4    speed factor 2..6
 SPDSCALE:
@@ -533,44 +718,44 @@ SETUPLEVEL:
         ADD HL,HL
         ADD HL,HL
         ADD HL,HL               ; *16
-        LD DE,$0200
+        LD DE,$0300             ; enemies climb faster
         ADD HL,DE
         LD A,H
-        CP 5
+        CP 7
         JR C,SL1
-        LD HL,$0500
+        LD HL,$0700
 SL1:    CALL SPDSCALE
         LD (ESPEED),HL
-        LD HL,$0500
+        LD HL,$0700
         CALL SPDSCALE
         LD (BULSPD),HL
-        ; flip interval = max(10, 46-2L)
+        ; flip interval = max(8, 32-2L)
         LD A,C
         ADD A,A
         LD B,A
-        LD A,46
+        LD A,32
         SUB B
         JR C,SL2a
-        CP 10
+        CP 8
         JR NC,SL2
-SL2a:   LD A,10
+SL2a:   LD A,8
 SL2:    LD (FLIPINT),A
-        ; spawn interval = max(8, 34-2L)
-        LD A,34
+        ; spawn interval = max(6, 22-2L)
+        LD A,22
         SUB B
         JR C,SL3a
-        CP 8
+        CP 6
         JR NC,SL3
-SL3a:   LD A,8
+SL3a:   LD A,6
 SL3:    LD (SPAWNINT),A
         ; tanker chance = min(100, (L-1)*10), none on level 1
         LD A,C
         OR A
         JR Z,SL4
         DEC A
-        CP 10
+        CP 7
         JR C,SL4b
-        LD A,10
+        LD A,7
 SL4b:   LD B,A
         ADD A,A
         ADD A,A
@@ -595,16 +780,16 @@ SL5:    LD B,A                  ; B = normal fire chance
         JR SL5c
 SL5h:   ADD A,A                 ; 3 high: double
 SL5c:   LD (FIREPROB),A
-        ; rim crawl interval = max(3, 10-L/2)
+        ; rim crawl interval = max(4, 10-L/2)
         LD A,C
         SRL A
         LD B,A
-        LD A,14
+        LD A,10
         SUB B
         JR C,SL6a
-        CP 5
+        CP 4
         JR NC,SL6
-SL6a:   LD A,5
+SL6a:   LD A,4
 SL6:    LD (CRAWLINT),A
         ; number of enemies = min(30, 8 + L + 2*cycle)
         LD A,C
@@ -642,6 +827,29 @@ SL7b:   LD (SPAWNLEFT),A
         JR NZ,SL8
         INC L
 SL8:    LD (RSEED),HL
+        LD A,2
+        LD (ZAPS),A
+        LD HL,SPINE
+        LD B,16
+SL9:    LD (HL),255
+        INC HL
+        DJNZ SL9
+        ; mix of the newer enemies
+        LD A,(LEVEL)
+        LD BC,$0206             ; drillers from web 3: +6 per web, max 40
+        LD D,40
+        CALL PROB
+        LD (DRILLPROB),A
+        LD A,(LEVEL)
+        LD BC,$0405             ; rollers from web 5
+        LD D,36
+        CALL PROB
+        LD (ROLLPROB),A
+        LD A,(LEVEL)
+        LD BC,$0604             ; sparkers from web 7
+        LD D,28
+        CALL PROB
+        LD (SPARKPROB),A
         ; colour for this cycle of 16 levels
         LD A,C
         RRCA
@@ -655,6 +863,23 @@ SL8:    LD (RSEED),HL
         ADD HL,DE
         LD A,(HL)
         LD (TUBECOL),A
+        RET
+
+; A = level, B = first level, C = step, D = cap -> A = chance out of 256
+PROB:   SUB B
+        JR C,PR0
+        INC A
+        LD E,A
+        XOR A
+PR1:    ADD A,C
+        CP D
+        JR NC,PR2
+        DEC E
+        JR NZ,PR1
+        RET
+PR2:    LD A,D
+        RET
+PR0:    XOR A
         RET
 
 ; ---- "LEVEL nn" screen ----
@@ -676,7 +901,33 @@ LEVELINTRO:
         LD A,(LEVEL)
         INC A
         CALL PRDEC2
-        CALL SETXOR
+        LD A,(BONUSB+1)
+        LD HL,BONUSB+2
+        OR (HL)
+        JR Z,LI1
+        LD HL,$0202
+        LD (TSX),HL
+        LD HL,$7836             ; y=120 x=54
+        LD (TX),HL
+        LD HL,S_BONUS
+        CALL PRINT
+        LD HL,BONUSB
+        CALL BCDSTR
+        LD HL,NUMBUF
+        CALL PRINT
+        XOR A
+        LD (BONUSB+1),A
+        LD (BONUSB+2),A
+LI1:    LD A,(DEMO)
+        OR A
+        JR Z,LI2
+        LD HL,$0303
+        LD (TSX),HL
+        LD HL,$1E50             ; y=30 x=80
+        LD (TX),HL
+        LD HL,S_DEMO
+        CALL PRINT
+LI2:    CALL SETXOR
         LD B,60
         JP DELAYF
 
@@ -701,22 +952,29 @@ CO0b:   LD (HL),0
 
 ; ---- shape set-up: A = shape 0..15; builds the projection table ----
 SETUPSHAPE:
-        LD L,A
-        LD H,0
-        ADD HL,HL
-        LD D,H
-        LD E,L                  ; 2a
-        ADD HL,HL
-        LD B,H
-        LD C,L                  ; 4a
-        ADD HL,HL
-        ADD HL,HL
-        ADD HL,HL               ; 32a
-        ADD HL,BC
-        ADD HL,DE               ; 38a
-        LD DE,SHAPES
-        ADD HL,DE
-        LD A,(HL)
+        LD HL,SHAPES
+        OR A
+        JR Z,SU3
+        LD B,A
+SU1:    LD A,(HL)               ; skip a shape
+        LD DE,38
+        BIT 1,A
+        JR Z,SU2
+        INC HL
+        INC HL
+        INC HL
+        INC HL
+        LD A,(HL)               ; mirrored: c byte, then (c/2+1) points
+        SRL A
+        INC A
+        ADD A,A
+        INC A
+        LD E,A
+SU2:    ADD HL,DE
+        DJNZ SU1
+SU3:    LD A,(HL)
+        LD C,A
+        AND 1
         LD (CLOSED),A
         INC HL
         LD A,(HL)
@@ -728,12 +986,61 @@ SETUPSHAPE:
         LD A,(HL)
         LD (PSTART),A
         INC HL
+        ; unpack the 17 rim points into the first row of PROJ
+        LD DE,PROJ
+        BIT 1,C
+        JR NZ,SU4
+        LD BC,34
+        LDIR
+        JR SU6
+SU4:    LD A,(HL)               ; c
+        INC HL
+        LD (MC),A
+        SRL A
+        INC A
+        LD C,A                  ; n points stored
+        ADD A,A
+        PUSH BC
+        LD C,A
+        LD B,0
+        LDIR                    ; DE -> after them
+        POP BC
+        LD A,(MC)
+        SUB C                   ; first source point c-n
+        LD B,A
+        INC B
+        ADD A,A
+        LD L,A
+        LD H,0
+        PUSH DE
+        LD DE,PROJ
+        ADD HL,DE
+        POP DE
+SU5:    LD A,(HL)               ; mirror image: x -> 256-x
+        NEG
+        LD (DE),A
+        INC HL
+        INC DE
+        LD A,(HL)
+        LD (DE),A
+        INC DE
+        DEC HL
+        DEC HL
+        DEC HL
+        DJNZ SU5
+        LD A,(MC)
+        CP 15
+        JR NZ,SU6
+        LD HL,PROJ              ; point 16 = point 0
+        LDI
+        LDI
+SU6:    LD HL,PROJ
         LD (RIMPTR),HL
         LD HL,PROJ
         LD (PPTR),HL
         LD HL,DSCALE
         LD (DPTR),HL
-        LD C,32
+        LD C,9
 SS1:    LD HL,(DPTR)
         LD A,(HL)
         INC HL
@@ -810,17 +1117,26 @@ M8N:    DJNZ M8
 ; ===========================================================================
 ;  GEOMETRY
 ; ===========================================================================
-; D = depth 0..31, E = edge point 0..16 -> HL = address in PROJ
-PTADDR: LD L,D
+; D = depth 0..32, E = edge point 0..16 -> HL -> points E and E+1 at that depth.
+; Depths 0,4,8..32 are stored in PROJ; the others are interpolated between
+; their neighbours into EDGEBUF.  Preserves DE.
+PTADDR: LD A,D
+        AND 3
+        LD (PFRAC),A
+        LD A,D
+        RRCA
+        RRCA
+        AND $0F                 ; stored level
+        LD L,A
         LD H,0
         ADD HL,HL
         LD B,H
-        LD C,L                  ; 2d
+        LD C,L                  ; 2 level
         ADD HL,HL
         ADD HL,HL
         ADD HL,HL
-        ADD HL,HL               ; 32d
-        ADD HL,BC               ; 34d
+        ADD HL,HL               ; 32 level
+        ADD HL,BC               ; 34 level
         LD A,E
         ADD A,A
         LD C,A
@@ -828,6 +1144,50 @@ PTADDR: LD L,D
         ADD HL,BC
         LD BC,PROJ
         ADD HL,BC
+        LD A,(PFRAC)
+        OR A
+        RET Z
+        PUSH DE
+        EX DE,HL                ; DE -> nearer level
+        LD HL,34
+        ADD HL,DE               ; HL -> further level
+        LD BC,EDGEBUF
+        CP 2
+        JR Z,PTH
+        JR NC,PTF
+PTN:    LD A,(DE)               ; 1/4 of the way: halfway, then halfway to nearer
+        ADD A,(HL)
+        RRA
+        EX DE,HL
+        ADD A,(HL)
+        EX DE,HL
+        RRA
+        CALL PTPUT
+        JR NZ,PTN
+        JR PTX
+PTH:    LD A,(DE)               ; halfway
+        ADD A,(HL)
+        RRA
+        CALL PTPUT
+        JR NZ,PTH
+        JR PTX
+PTF:    LD A,(DE)               ; 3/4 of the way: halfway, then halfway to further
+        ADD A,(HL)
+        RRA
+        ADD A,(HL)
+        RRA
+        CALL PTPUT
+        JR NZ,PTF
+PTX:    POP DE
+        LD HL,EDGEBUF
+        RET
+; store A, step all three pointers; NZ while bytes remain
+PTPUT:  LD (BC),A
+        INC DE
+        INC HL
+        INC BC
+        LD A,C
+        CP (EDGEBUF+4)&$FF
         RET
 
 ; point inside a lane.  D = depth, E = lane, A = across 0..8 (eighths)
@@ -921,7 +1281,6 @@ SH1:    SRL A
 
 ; across position f (eighths): base point, target point, shift
 ; points: 0 = left edge, 1 = lane centre, 2 = right edge
-FTAB:   DB 0,0,0, 0,1,2, 0,1,1, 1,0,2, 1,1,0, 1,2,2, 1,2,1, 2,1,2, 2,2,0
 
 ; HL -> edge point (x,y), next edge follows -> CPT = midpoint, B = x, C = y
 MIDPT:  LD A,(HL)
@@ -964,31 +1323,68 @@ DO1:    LD A,(HL)
         JR NC,DOOUT
         CALL OBJPT
         JR DODRAW
-DOOUT:  SUB 4                   ; outward: P = 2*P(d) - P(d+k)
+DOOUT:  SUB 4                   ; outward by k = 1..3 (claw parts outside the rim)
         LD (OK),A
         XOR A
-        CALL OBJPT
+        CALL OBJPT              ; point on the rim
         LD A,B
         LD (OX0),A
         LD A,C
         LD (OY0),A
-        LD A,(OK)
-        CALL OBJPT
-        PUSH BC
-        LD E,B
+        LD A,(OD)               ; outward = at right angles to this lane's
+        LD D,A                  ; stretch of rim: (y0-y1, x1-x0)
+        LD A,(OLANE)
+        LD E,A
+        CALL PTADDR
+        LD C,(HL)               ; x0
+        INC HL
+        LD B,(HL)               ; y0
+        INC HL
+        LD A,(HL)               ; x1
+        INC HL
+        SUB C
+        LD E,A
+        SBC A,A
+        LD D,A                  ; DE = x1-x0
+        LD A,B
+        SUB (HL)
+        LD L,A
+        SBC A,A
+        LD H,A                  ; HL = y0-y1
+        EX DE,HL                ; DE = outward x, HL = outward y
+        ; scale the direction so its longer side is 9..17 pixels: the claw
+        ; keeps its height on short or steep lanes
+        LD B,6
+DQ1:    CALL DMAX
+        CP 9
+        JR NC,DQ2
+        SLA E
+        RL D
+        ADD HL,HL
+        DJNZ DQ1
+DQ2:    CALL DMAX
+        CP 18
+        JR C,DQ3
+        SRA D
+        RR E
+        SRA H
+        RR L
+        JR DQ2
+DQ3:    PUSH HL
+        CALL SCK                ; x = rim x + dx*k/4
         LD A,(OX0)
-        CALL REFL
+        CALL ADDCLAMP
         LD (OX0),A
-        POP BC
-        LD E,C
+        POP DE
+        CALL SCK                ; y = rim y + dy*k/4
         LD A,(OY0)
-        CALL REFL
+        CALL ADDCLAMP
         CP 10                   ; keep clear of the score line
         JR NC,DOY1
         LD A,10
-DOY1:   CP 192
+DOY1:   CP SCRH
         JR C,DOY2
-        LD A,191
+        LD A,SCRH-1
 DOY2:   LD C,A
         LD A,(OX0)
         LD B,A
@@ -1001,7 +1397,7 @@ DO3:    LD A,B
         LD A,C
         LD (CURY),A
         POP HL
-        JR DO1
+        JP DO1
 
 ; point of the current object: A = extra depth, (OF) = across -> B = x, C = y
 OBJPT:  LD B,A
@@ -1016,19 +1412,46 @@ OP1:    LD D,A
         LD A,(OF)
         JP LANEPT
 
-; A = rim coordinate, E = inner coordinate
-; -> A = A + (A - E)/2 = (3A - E)/2, clamped to 0..255
-REFL:   LD L,A
+; A = larger of |DE| and |HL| (both small signed numbers)
+DMAX:   LD A,E
+        BIT 7,D
+        JR Z,DM1
+        NEG
+DM1:    LD C,A
+        LD A,L
+        BIT 7,H
+        JR Z,DM2
+        NEG
+DM2:    CP C
+        RET NC
+        LD A,C
+        RET
+
+; DE = DE * k / 4 for k = (OK) 1..3 (signed)
+SCK:    SRA D
+        RR E                    ; d/2
+        LD A,(OK)
+        CP 2
+        RET Z
+        LD B,D
+        LD C,E
+        SRA D
+        RR E                    ; d/4
+        CP 1
+        RET Z
+        LD A,E                  ; 3d/4
+        ADD A,C
+        LD E,A
+        LD A,D
+        ADC A,B
+        LD D,A
+        RET
+
+; A = A + DE, clamped to 0..255
+ADDCLAMP:
+        LD L,A
         LD H,0
-        LD C,L
-        LD B,H
-        ADD HL,HL
-        ADD HL,BC               ; 3A
-        LD D,0
-        OR A
-        SBC HL,DE
-        SRA H
-        RR L
+        ADD HL,DE
         BIT 7,H
         JR NZ,RF0
         LD A,H
@@ -1063,7 +1486,7 @@ LINEHD: LD (LX0),HL
 DRAWTUBE:
         LD D,0
         CALL POLYD
-        LD D,31
+        LD D,32
         CALL POLYD
         LD E,0
 DT1:    PUSH DE
@@ -1076,7 +1499,7 @@ DT1:    PUSH DE
         LD (LY0),A
         POP DE
         PUSH DE
-        LD D,31
+        LD D,32
         CALL PTADDR
         LD A,(HL)
         LD (LX1),A
@@ -1128,10 +1551,10 @@ SETM:   LD (XOP),A
 
 ; draw (LX0,LY0)-(LX1,LY1).  Endpoints may be swapped.
 LINE:   LD A,(LY0)
-        CP 192
+        CP SCRH
         RET NC
         LD A,(LY1)
-        CP 192
+        CP SCRH
         RET NC
         LD A,(LX1)
         LD HL,LX0
@@ -1246,7 +1669,6 @@ PIXADDR:
         RRCA
         RRCA
         AND $1F
-        ADD A,HSCR/256
         LD H,A
         LD A,E
         AND 7
@@ -1260,7 +1682,11 @@ PIXADDR:
         RRCA
         AND $1F
         OR L
+        ADD A,HSCR&$FF
         LD L,A
+        LD A,H
+        ADC A,HSCR/256
+        LD H,A
         LD A,D
         AND 7
         PUSH HL
@@ -1272,11 +1698,10 @@ PIXADDR:
 PA1:    LD C,(HL)
         POP HL
         RET
-MASKTAB: DB $80,$40,$20,$10,$08,$04,$02,$01
 
 CLS:    LD HL,HSCR
         LD DE,HSCR+1
-        LD BC,6143
+        LD BC,SCRH*32-1
         LD (HL),0
         LDIR
         RET
@@ -1290,7 +1715,20 @@ PRINT:  LD A,(HL)
         RET Z
         INC HL
         PUSH HL
+        BIT 7,A
+        JR NZ,PTOK
         CALL PCHAR
+        POP HL
+        JR PRINT
+PTOK:   AND $7F                 ; a token: print dictionary word n
+        LD E,A
+        LD D,0
+        LD HL,DICT
+        ADD HL,DE
+        LD E,(HL)
+        LD HL,DICTW
+        ADD HL,DE
+        CALL PRINT
         POP HL
         JR PRINT
 
@@ -1319,15 +1757,17 @@ PCHAR:  CP ' '
         SUB 32
         LD L,A
         LD H,0
-        ADD HL,HL
         LD DE,FONTTAB
         ADD HL,DE
-        LD E,(HL)
-        INC HL
-        LD D,(HL)
-        LD A,D
-        OR E
+        LD A,(HL)
+        OR A
         JR Z,PCADV
+        LD L,A
+        LD H,0
+        ADD HL,HL
+        LD DE,GLYPHS
+        ADD HL,DE
+        EX DE,HL
 PC1:    LD A,(DE)
         CP $FF
         JR Z,PCADV
@@ -1430,30 +1870,19 @@ DRAWHUD:
         LD B,A
         XOR A
         LD (HUDDIRTY),A
-        BIT 1,B
-        JR NZ,HUDFULL
-        ; score only: clear x 0..39 of rows 0..7
-        LD HL,HSCR
-        LD C,8
-HS1:    LD B,5
-        PUSH HL
-HS2:    LD (HL),0
-        INC HL
-        DJNZ HS2
-        POP HL
-        LD DE,32
-        ADD HL,DE
-        DEC C
-        JR NZ,HS1
         CALL SETOR
         LD HL,$0101
         LD (TSX),HL
-        LD HL,$0104
-        LD (TX),HL
-        LD HL,SCORE
-        CALL BCDSTR
-        LD HL,NUMBUF
-        CALL PRINT
+        BIT 1,B
+        JR NZ,HUDFULL
+        LD C,0                  ; score and enemies-left areas only
+        LD B,5
+        CALL HUDCLR
+        LD C,21
+        LD B,3
+        CALL HUDCLR
+        CALL HUDSC
+        CALL HUDLEFT
         JP SETXOR
 HUDFULL:
         LD HL,HSCR
@@ -1461,29 +1890,39 @@ HUDFULL:
         LD BC,32*10-1
         LD (HL),0
         LDIR
-        CALL SETOR
-        LD HL,$0101
-        LD (TSX),HL
-        LD HL,$0104
+        CALL HUDSC
+        LD HL,$0130             ; x=48
         LD (TX),HL
-        LD HL,SCORE
-        CALL BCDSTR
-        LD HL,NUMBUF
+        LD HL,S_ZAP
         CALL PRINT
-        LD HL,$0164
+        LD A,(ZAPS)
+        ADD A,'0'
+        CALL PCHAR
+        LD HL,$0154             ; x=84
         LD (TX),HL
-        LD HL,S_LV
+        LD HL,S_DEMO
+        LD A,(DEMO)
+        OR A
+        JR NZ,HUF1
+        LD HL,S_LEVEL
         CALL PRINT
         LD A,(LEVEL)
         INC A
         CALL PRDEC2
+        JR HUF2
+HUF1:   CALL PRINT
+HUF2:   LD HL,$018A             ; x=138
+        LD (TX),HL
+        LD HL,S_LEFT
+        CALL PRINT
+        CALL HUDLEFT
         ; spare lives as little claws (top right)
         LD A,(LIVES)
         DEC A
         JR Z,HU9
-        CP 7
+        CP 5
         JR C,HU1
-        LD A,7
+        LD A,5
 HU1:    LD B,A
         LD A,246
 HU2:    PUSH BC
@@ -1512,6 +1951,55 @@ HU2:    PUSH BC
         POP BC
         DJNZ HU2
 HU9:    JP SETXOR
+
+; clear B bytes from column C on HUD rows 0..7
+HUDCLR: LD HL,HSCR
+        LD E,C
+        LD D,0
+        ADD HL,DE
+        LD C,8
+HC1:    PUSH HL
+        PUSH BC
+HC2:    LD (HL),0
+        INC HL
+        DJNZ HC2
+        POP BC
+        POP HL
+        LD DE,32
+        ADD HL,DE
+        DEC C
+        JR NZ,HC1
+        RET
+
+HUDSC:  LD HL,$0104
+        LD (TX),HL
+        LD HL,SCORE
+        CALL BCDSTR
+        LD HL,NUMBUF
+        JP PRINT
+
+; enemies still to beat on this web: waiting + on the web (not bullets)
+HUDLEFT:
+        LD HL,$01A8             ; x=168
+        LD (TX),HL
+        LD HL,ENEMY
+        LD B,MAXE
+        LD A,(SPAWNLEFT)
+        LD C,A
+HL1:    LD A,(HL)
+        OR A
+        JR Z,HL2
+        CP 3
+        JR Z,HL2
+        INC C
+HL2:    LD DE,ESIZE
+        ADD HL,DE
+        DJNZ HL1
+        LD A,C
+        CP 99
+        JR C,HL3
+        LD A,99
+HL3:    JP PRDEC2
 
 ; ---- scoring: add BCD DE to SCORE ----
 ADDSC:  LD HL,SCORE+2
@@ -1558,14 +2046,101 @@ BC1:    LD A,3
 ; ===========================================================================
 ; A = bit0 fire, bit1 left, bit2 right (pressed = 1)
 GETKEYS:
-        LD A,(LAST_K+1)
+        LD HL,(LAST_K)
+        LD A,H
         CPL
+        LD C,A                  ; pressed = 1: bit 0 SHIFT, bits 1-5 columns
         RRCA
-        AND 7
+        AND 7                   ; fire, left, right by column
+        LD B,A
+        LD A,C
+        AND $3F
+        CP 1                    ; SHIFT on its own = zapper (SHIFT+5/8 are the
+        JR NZ,GK1               ; cursor keys, e.g. PC arrows in EightyOne)
+        SET 3,B
+GK1:    LD A,L
+        AND 8                   ; a key in the 1-5 row?
+        JR NZ,GK2
+        BIT 5,C                 ; ...in the column of 5
+        JR Z,GK2
+        SET 1,B                 ; 5 = left (cursor keys and joysticks)
+GK2:    LD A,B
         RET
 
-INPUT:  CALL GETKEYS
+; keys for this update: the player's, or the demo's own play
+READKEYS:
+        LD A,(DEMO)
+        OR A
+        JP Z,GETKEYS
+        LD HL,DEMOTAP
+        INC (HL)
+        BIT 0,(HL)
+        LD A,1
+        RET Z                   ; every other update: fire only (a "tap")
+        CALL TARGET
+        CP $FF
+        LD A,1
+        RET Z
+        LD A,D
+        CALL TOWARD             ; C = enemy's way to the player
+        LD A,C
+        OR A
+        LD A,1
+        RET Z
+        LD A,C
+        CP 1
+        LD A,3                  ; player moves the other way: left
+        RET Z
+        LD A,5                  ; right
+        RET
+
+; most dangerous enemy (lowest depth): A = D = lane ($FF none), (TGTPTR)
+TARGET: LD HL,ENEMY
+        LD B,MAXE
+        LD C,$FF
+        LD D,$FF
+TG1:    LD A,(HL)
+        OR A
+        JR Z,TG2
+        CP 3
+        JR Z,TG2
+        INC HL
+        LD E,(HL)
+        INC HL
+        INC HL
+        LD A,(HL)
+        DEC HL
+        DEC HL
+        DEC HL
+        CP C
+        JR NC,TG2
+        LD C,A
+        LD D,E
+        LD (TGTPTR),HL
+TG2:    PUSH DE
+        LD DE,ESIZE
+        ADD HL,DE
+        POP DE
+        DJNZ TG1
+        LD A,D
+        RET
+
+INPUT:  CALL READKEYS
         LD (KEYS),A
+        AND 8                   ; zapper, on a new press only
+        LD HL,PREVZAP
+        LD C,(HL)
+        LD (HL),A
+        JR Z,IZ0
+        LD A,C
+        OR A
+        CALL Z,ZAPPER
+IZ0:    CALL MOVECLAW
+        JR IN3
+
+; left / right with tap and auto-repeat (KEYS already read)
+MOVECLAW:
+        LD A,(KEYS)
         AND 6
         LD B,A
         LD A,(PREVDIR)
@@ -1575,19 +2150,19 @@ INPUT:  CALL GETKEYS
         JR Z,IN0
         ; new press (or change of direction): move one lane now
         OR A
-        JR Z,IN3
+        RET Z
         LD A,(RDELAY)
         LD C,A
         JR INMV
 IN0:    OR A
-        JR Z,IN3                ; nothing held
+        RET Z                   ; nothing held
         ; key held: auto-repeat when FRAMES reaches REPF
         LD A,(FRAMES)
         LD HL,REPF
         SUB (HL)
         JR Z,IN1
         BIT 7,A
-        JR Z,IN3
+        RET Z
 IN1:    LD A,(RRATE)
         LD C,A
 INMV:   LD A,(FRAMES)
@@ -1601,6 +2176,7 @@ INMV:   LD A,(FRAMES)
 IN2a:   LD A,(PLANE)
         CALL NEXTLANE
         LD (PLANE),A
+        RET
 IN3:    LD A,(FIRECOOL)
         OR A
         JR Z,IN4
@@ -1625,7 +2201,7 @@ IN6:    LD (HL),1
         LD (HL),A
         INC HL
         LD (HL),0
-        LD A,3
+        LD A,2
         LD (FIRECOOL),A
         RET
 
@@ -1731,7 +2307,7 @@ UPDS1:  LD A,(CS_ACT)
         OR A
         RET Z
         LD A,(CS_Z)
-        ADD A,14
+        ADD A,20
         JR NC,US1
         XOR A
         LD (CS_ACT),A
@@ -1776,7 +2352,7 @@ SHOTPLOT:
         LD D,B                  ; x
         LD E,C                  ; y
         LD A,E
-        CP 191
+        CP SCRH-1
         RET NC
         CALL PIXADDR
         LD A,C
@@ -1795,13 +2371,22 @@ SHOTPLOT:
 
 ; ---- enemy update ----
 UPDE1:  LD A,(CE_TYPE)
-        OR A
-        RET Z
-        CP 3
-        JP Z,UEBUL
-        CP 2
-        JP Z,UETANK
-        ; flipper
+        DEC A
+        JP Z,UEFLIP             ; 1 bowtie
+        DEC A
+        JP Z,UETANK             ; 2 carrier
+        DEC A
+        JP Z,UEBUL              ; 3 bullet
+        DEC A
+        JP Z,UEDRILL            ; 4 driller
+        DEC A
+        JP Z,UEROLL             ; 5 roller
+        DEC A
+        JP Z,UESPARK            ; 6 sparker
+        RET
+
+; ---- bowtie: climbs, flips between lanes, crawls round the rim ----
+UEFLIP: CALL FLIPSTEP
         LD A,(CE_Z)
         OR A
         JR Z,UFRIM
@@ -1827,9 +2412,7 @@ UF0:    LD HL,CE_TIM
         RLCA
         JR C,UF1
         LD C,$FF
-UF1:    LD A,(CE_LANE)
-        CALL NEXTLANE
-        LD (CE_LANE),A
+UF1:    CALL STARTFLIP
 UF2:    LD A,(CE_Z)
         CP 48
         RET C
@@ -1850,19 +2433,57 @@ UFRIM:  LD HL,CE_TIM
         LD A,(CE_LANE)
         LD HL,PLANE
         CP (HL)
-        JR Z,UFGRAB             ; it has sat in your lane a whole step: grabbed
+        JR Z,UFGRAB             ; sat in your lane for a whole step: grabbed
         CALL TOWARD
         LD A,C
         OR A
         RET Z
-        LD A,(CE_LANE)
-        CALL NEXTLANE
-        LD (CE_LANE),A
-        RET
+        JP STARTFLIP
 UFGRAB: LD A,1
         LD (PDEAD),A
         RET
 
+; advance a flip in progress; on the last phase move to the new lane
+FLIPSTEP:
+        LD A,(CE_FLIP)
+        OR A
+        RET Z
+        INC A
+        LD B,A
+        AND 3
+        CP 3
+        LD A,B
+        JR Z,FS1
+        LD (CE_FLIP),A
+        RET
+FS1:    LD C,1
+        BIT 7,A
+        JR Z,FS2
+        LD C,$FF
+FS2:    LD A,(CE_LANE)
+        CALL NEXTLANE
+        LD (CE_LANE),A
+        XOR A
+        LD (CE_FLIP),A
+        RET
+
+; start a flip in direction C unless already flipping or at the end of an open web
+STARTFLIP:
+        LD A,(CE_FLIP)
+        OR A
+        RET NZ
+        LD A,(CE_LANE)
+        LD B,A
+        CALL NEXTLANE
+        CP B
+        RET Z
+        LD A,C
+        AND $80
+        OR 1
+        LD (CE_FLIP),A
+        RET
+
+; ---- carrier: climbs slowly, splits into two bowties at the rim ----
 UETANK: LD HL,(ESPEED)
         SRL H
         RR L
@@ -1870,7 +2491,6 @@ UETANK: LD HL,(ESPEED)
         LD A,(CE_Z)
         OR A
         RET NZ
-        ; reached the rim: split into two flippers
         LD A,1
         LD (CE_TYPE),A
         LD A,(CRAWLINT)
@@ -1888,6 +2508,7 @@ UETANK: LD HL,(ESPEED)
         LD B,1
         JP SPAWNE
 
+; ---- bullet ----
 UEBUL:  LD HL,(BULSPD)
         CALL MOVEZ
         LD A,(CE_Z)
@@ -1895,6 +2516,122 @@ UEBUL:  LD HL,(BULSPD)
         RET NZ
         XOR A
         LD (CE_TYPE),A
+        LD A,(CE_LANE)
+        LD HL,PLANE
+        CP (HL)
+        RET NZ
+        LD A,1
+        LD (PDEAD),A
+        RET
+
+; ---- driller: climbs to a set depth leaving a spine, then backs away ----
+UEDRILL:
+        LD A,(CE_FLIP)
+        OR A
+        JR NZ,UD2
+        LD HL,(ESPEED)
+        CALL MOVEZ
+        LD A,(CE_LANE)
+        LD E,A
+        LD D,0
+        LD HL,SPINE
+        ADD HL,DE
+        LD A,(CE_Z)
+        CP (HL)
+        JR NC,UD1
+        LD (HL),A               ; the spine reaches up to here
+UD1:    LD HL,CE_TIM
+        CP (HL)
+        RET NC
+        LD A,1
+        LD (CE_FLIP),A
+        RET
+UD2:    LD HL,(CE_ZF)
+        LD DE,(ESPEED)
+        ADD HL,DE
+        LD (CE_ZF),HL
+        LD A,H
+        CP 250
+        RET C
+        XOR A
+        LD (CE_TYPE),A          ; gone back down
+        LD HL,HUDDIRTY
+        SET 0,(HL)
+        RET
+
+; ---- roller: quick, rolls across the lanes, keeps rolling on the rim ----
+UEROLL: LD A,(CE_Z)
+        OR A
+        JR Z,UR2
+        LD HL,(ESPEED)
+        LD D,H
+        LD E,L
+        SRL D
+        RR E
+        SRL D
+        RR E
+        ADD HL,DE
+        CALL MOVEZ
+UR2:    LD HL,CE_TIM
+        DEC (HL)
+        RET NZ
+        LD A,(CE_Z)
+        OR A
+        LD A,5
+        JR NZ,UR3
+        LD A,(CRAWLINT)
+UR3:    LD (HL),A
+        LD A,(CE_Z)
+        OR A
+        JR NZ,UR4
+        LD A,(CE_LANE)
+        LD HL,PLANE
+        CP (HL)
+        JP Z,UFGRAB
+UR4:    LD A,(CE_FLIP)
+        LD C,A
+        LD A,(CE_LANE)
+        LD B,A
+        CALL NEXTLANE
+        CP B
+        JR NZ,UR5
+        LD A,C                  ; end of an open web: roll back
+        NEG
+        LD (CE_FLIP),A
+        RET
+UR5:    LD (CE_LANE),A
+        RET
+
+; ---- sparker: parks near the rim and electrifies its lane now and then ----
+UESPARK:
+        LD A,(CE_Z)
+        CP 37
+        JR C,UK1
+        LD HL,(ESPEED)
+        CALL MOVEZ
+        LD A,(CE_Z)
+        CP 36
+        RET NC
+        LD A,36
+        LD (CE_Z),A
+        LD A,40
+        LD (CE_TIM),A
+        RET
+UK1:    LD HL,CE_TIM
+        DEC (HL)
+        JR NZ,UK2
+        LD A,(CE_FLIP)
+        XOR 1
+        LD (CE_FLIP),A
+        LD (HL),36              ; quiet
+        JR Z,UK2
+        LD (HL),11              ; sparking
+UK2:    LD A,(CE_FLIP)
+        OR A
+        RET Z
+        LD A,(CE_TIM)
+        CP 8                    ; first few updates of a spark are a warning
+        RET NC
         LD A,(CE_LANE)
         LD HL,PLANE
         CP (HL)
@@ -1913,7 +2650,8 @@ MOVEZ:  EX DE,HL
 MZ1:    LD (CE_ZF),HL
         RET
 
-; spawn enemy: B = type, A = lane, (SPZ) = depth.  Carry set if no room.
+; spawn enemy: B = type, A = lane, (SPZ) = depth.  Carry set if no room,
+; otherwise HL = the new record.
 SPAWNE: LD C,A
         LD HL,ENEMY
         LD DE,ESIZE
@@ -1929,6 +2667,7 @@ SE1:    PUSH AF
         SCF
         RET
 SE2:    POP AF
+        PUSH HL
         LD (HL),B
         INC HL
         LD (HL),C
@@ -1940,10 +2679,14 @@ SE2:    POP AF
         INC HL
         LD A,(FLIPINT)
         LD (HL),A
+        LD DE,4
+        ADD HL,DE
+        LD (HL),0               ; no flip / state
+        POP HL
         OR A
         RET
 
-; ---- wave spawner ----
+; ---- wave spawner: picks the type from the level's mix ----
 SPAWN:  LD A,(SPAWNLEFT)
         OR A
         RET Z
@@ -1960,27 +2703,74 @@ SPAWN:  LD A,(SPAWNLEFT)
         LD (SPZ),A
         CALL RND
         LD HL,TANKPROB
-        LD B,1
-        CP (HL)
-        JR NC,SPW1
         LD B,2
+        SUB (HL)
+        JR C,SPW1
+        INC HL
+        LD B,4
+        SUB (HL)
+        JR C,SPW1
+        INC HL
+        LD B,5
+        SUB (HL)
+        JR C,SPW1
+        INC HL
+        LD B,6
+        SUB (HL)
+        JR C,SPW1
+        LD B,1
 SPW1:   CALL RND
         AND 15
         IFDEF TESTLANE
         LD A,(PLANE)
         ENDIF
+        PUSH BC
         CALL SPAWNE
+        POP BC
         RET C
-        LD HL,SPAWNLEFT
+        LD A,B
+        CP 4
+        JR NZ,SPW2
+        LD DE,4                 ; driller: depth it climbs to (48-175)
+        ADD HL,DE
+        CALL RND
+        AND 127
+        ADD A,48
+        LD (HL),A
+        JR SPW3
+SPW2:   CP 5
+        JR NZ,SPW3
+        LD DE,8                 ; roller: direction it rolls
+        ADD HL,DE
+        LD (HL),1
+        CALL RND
+        RLCA
+        JR NC,SPW3
+        LD (HL),$FF
+SPW3:   LD HL,SPAWNLEFT
         DEC (HL)
         RET
 
 ; ---- enemy draw (erase old image, draw new) ----
+; the look of an enemy is its type (7 = sparker sparking), flip phase,
+; lane and depth; it is redrawn only when one of these changes.
 DRAWE1: LD A,(CE_TYPE)
-        OR A
+        LD C,A
+        LD E,0
         LD B,$FF
+        OR A
         JR Z,DE2
-        LD A,(CE_Z)
+        CP 1
+        JR NZ,DEa
+        LD A,(CE_FLIP)
+        LD E,A
+DEa:    LD A,C
+        CP 6
+        JR NZ,DEb
+        LD A,(CE_FLIP)
+        ADD A,C
+        LD C,A
+DEb:    LD A,(CE_Z)
         RRCA
         RRCA
         RRCA
@@ -1990,11 +2780,13 @@ DRAWE1: LD A,(CE_TYPE)
         LD A,29
 DE1:    LD B,A
 DE2:    LD A,(CE_DTYPE)
-        LD HL,CE_TYPE
-        CP (HL)
+        CP C
         JR NZ,DECHG
         OR A
         RET Z
+        LD A,(CE_DFLIP)
+        CP E
+        JR NZ,DECHG
         LD A,(CE_DLANE)
         LD HL,CE_LANE
         CP (HL)
@@ -2005,39 +2797,84 @@ DE2:    LD A,(CE_DTYPE)
 DECHG:  LD A,1
         LD (COLDIRTY),A
         PUSH BC
+        PUSH DE
         LD A,(CE_DTYPE)
         OR A
         JR Z,DE3
-        CALL ESCRIPT
+        LD C,A
+        LD A,(CE_DFLIP)
+        LD E,A
         LD A,(CE_DD)
         LD B,A
         LD A,(CE_DLANE)
-        CALL DRAWOBJ
-DE3:    POP BC
-        LD A,(CE_TYPE)
+        CALL DRAWENT            ; erase the old image
+DE3:    POP DE
+        POP BC
+        LD A,C
         LD (CE_DTYPE),A
         OR A
         RET Z
+        LD A,E
+        LD (CE_DFLIP),A
         LD A,B
         LD (CE_DD),A
         LD A,(CE_LANE)
         LD (CE_DLANE),A
-        LD A,(CE_TYPE)
-        CALL ESCRIPT
-        LD A,(CE_DD)
-        LD B,A
-        LD A,(CE_LANE)
-        JP DRAWOBJ
+        ; fall through to draw the new one
 
-ESCRIPT:
-        LD HL,SC_FLIP
+; draw (XOR) an enemy: A = lane, B = depth, C = look type, E = flip phase
+DRAWENT:
+        LD (DLN),A
+        LD A,C
+        CP 7
+        JR NZ,DN1
+        PUSH BC                 ; sparking: lightning down to the rim
+        PUSH DE
+        LD A,(DLN)
+        LD B,0
+        LD HL,SC_SPARK
+        CALL DRAWOBJ
+        POP DE
+        POP BC
+        LD C,6
+DN1:    LD A,C
         CP 1
-        RET Z
-        LD HL,SC_TANK
+        JR NZ,DN3
+        LD A,E
+        OR A
+        JR Z,DN3
+        ; bowtie mid-flip: narrow towards the shared edge, then open out
+        ; on the far side of it in the next lane
+        LD HL,SC_FLIPR
+        BIT 7,E
+        JR Z,DN2
+        LD HL,SC_FLIPL
+DN2:    LD A,E
+        AND 3
         CP 2
-        RET Z
-        LD HL,SC_BUL
-        RET
+        LD A,(DLN)
+        JP NZ,DRAWOBJ
+        LD HL,SC_FLIPL
+        LD C,1
+        BIT 7,E
+        JR Z,DN2a
+        LD HL,SC_FLIPR
+        LD C,$FF
+DN2a:   CALL NEXTLANE
+        JP DRAWOBJ
+DN3:    LD A,C
+        DEC A
+        ADD A,A
+        LD E,A
+        LD D,0
+        LD HL,SCRTAB
+        ADD HL,DE
+        LD E,(HL)
+        INC HL
+        LD D,(HL)
+        EX DE,HL
+        LD A,(DLN)
+        JP DRAWOBJ
 
 ; ---- player claw ----
 DRAWCLAW:
@@ -2074,7 +2911,7 @@ CL1:    LD HL,(COP)
         INC HL
         LD A,(HL)
         LD C,A
-        SUB 14
+        SUB 20
         JR NC,CL2
         XOR A
 CL2:    LD (CLO),A
@@ -2115,28 +2952,46 @@ CL4:    LD A,(HL)
 CL8:    LD DE,ESIZE
         ADD HL,DE
         DJNZ CL4
+        ; no enemy hit: does it hit a spine in its lane?
+        LD A,(CLANE)
+        LD E,A
+        LD D,0
+        LD HL,SPINE
+        ADD HL,DE
+        LD A,(HL)
+        INC A
+        JR Z,CLNEXT
+        LD A,(CHI)
+        CP (HL)
+        JR C,CLNEXT
+        LD A,(HL)
+        ADD A,24                ; each hit shortens it
+        JR C,CLS1
+        CP 248
+        JR C,CLS2
+CLS1:   LD A,255
+CLS2:   LD (HL),A
+        LD HL,(COP)
+        LD (HL),0
+        LD DE,$0010
+        CALL ADDSC
 CLNEXT: LD HL,(COP)
         LD DE,SSIZE
         ADD HL,DE
         LD (COP),HL
         LD HL,COCNT
         DEC (HL)
-        JR NZ,CL1
+        JP NZ,CL1
         RET
 
 ; HL -> enemy record that was hit
 HITENEMY:
         LD A,(HL)
-        CP 1
-        JR Z,HFLIP
         CP 2
         JR Z,HTANK
-        LD (HL),0               ; bullet
-        RET
-HFLIP:  LD (HL),0
-        LD DE,$0150
-        JP ADDSC
-HTANK:  LD (HL),1               ; tanker becomes a flipper...
+        LD (HL),0
+        JP SCORETYPE
+HTANK:  LD (HL),1               ; carrier becomes a bowtie...
         INC HL
         LD A,(HL)
         PUSH AF
@@ -2154,6 +3009,185 @@ HTANK:  LD (HL),1               ; tanker becomes a flipper...
         CALL SPAWNE
         LD DE,$0100
         JP ADDSC
+
+; A = enemy type: add its score
+SCORETYPE:
+        DEC A
+        ADD A,A
+        LD E,A
+        LD D,0
+        LD HL,SCORETAB
+        ADD HL,DE
+        LD E,(HL)
+        INC HL
+        LD D,(HL)
+        LD A,D
+        OR E
+        RET Z
+        JP ADDSC
+
+; ---- the zapper (SHIFT): first use clears the web, second use one enemy ----
+ZAPPER: LD A,(ZAPS)
+        OR A
+        RET Z
+        DEC A
+        LD (ZAPS),A
+        LD HL,HUDDIRTY
+        SET 1,(HL)
+        LD A,(ZAPS)
+        OR A
+        JR Z,ZP2
+        LD HL,ENEMY
+        LD B,MAXE
+ZP1:    PUSH BC
+        PUSH HL
+        LD A,(HL)
+        OR A
+        CALL NZ,ZAPONE
+        POP HL
+        LD DE,ESIZE
+        ADD HL,DE
+        POP BC
+        DJNZ ZP1
+        JR FLASH
+ZP2:    CALL TARGET
+        CP $FF
+        JR Z,FLASH
+        LD HL,(TGTPTR)
+        CALL ZAPONE
+FLASH:  CALL INVERT             ; flash the whole picture
+        LD B,3
+        CALL DELAYF
+INVERT: LD HL,LBUFS+2
+        LD C,NBANDS
+IV1:    LD B,32
+IV2:    LD A,(HL)
+        XOR $80
+        LD (HL),A
+        INC HL
+        DJNZ IV2
+        LD DE,LSTRIDE-32
+        ADD HL,DE
+        DEC C
+        JR NZ,IV1
+        RET
+ZAPONE: LD A,(HL)
+        LD (HL),0
+        JR SCORETYPE
+
+; ---- redraw spines whose length changed ----
+DRAWSPINES:
+        LD B,0
+DSP1:   LD HL,SPINE
+        LD E,B
+        LD D,0
+        ADD HL,DE
+        LD A,(HL)
+        CP 255
+        JR Z,DSP2
+        RRCA
+        RRCA
+        RRCA
+        AND 31
+DSP2:   LD C,A
+        LD HL,DSPINE
+        ADD HL,DE
+        LD A,(HL)
+        CP C
+        JR Z,DSP9
+        LD (HL),C
+        PUSH BC
+        CP 255
+        CALL NZ,SPINELINE       ; erase the old one
+        POP BC
+        PUSH BC
+        LD A,C
+        CP 255
+        CALL NZ,SPINELINE       ; draw the new one
+        POP BC
+DSP9:   INC B
+        LD A,B
+        CP 16
+        JR NZ,DSP1
+        RET
+
+; XOR a spine: lane B, from depth A down to the far end, along the lane centre
+SPINELINE:
+        PUSH BC
+        LD D,A
+        LD E,B
+        LD A,4
+        CALL LANEPT
+        LD A,B
+        LD (LX0),A
+        LD A,C
+        LD (LY0),A
+        POP BC
+        PUSH BC
+        LD E,B
+        LD D,32
+        LD A,4
+        CALL LANEPT
+        LD A,B
+        LD (LX1),A
+        LD A,C
+        LD (LY1),A
+        CALL LINE
+        POP BC
+        RET
+
+; ---- pause (H) ----
+PAUSE:  CALL PAUSETXT
+PS1:    CALL KEYCODE            ; wait for H to be let go
+        CP K_H
+        JR Z,PS1
+PS2:    CALL KEYCODE
+        CP K_Q
+        JR Z,PSQ
+        CP K_H
+        JR NZ,PS2
+PS3:    CALL KEYCODE
+        CP K_H
+        JR Z,PS3
+        CALL PAUSETXT
+        LD A,(FRAMES)
+        LD (LASTF),A
+        XOR A
+        RET
+PSQ:    POP HL                  ; drop the return address
+        JP GAMEOVER
+PAUSETXT:
+        LD HL,$0202
+        LD (TSX),HL
+        LD HL,$5C5C             ; y=92 x=92
+        LD (TX),HL
+        LD HL,S_PAUSED
+        JP PRINT
+
+; ---- demo (attract mode) ----
+DEMOGO: LD A,1
+        LD (DEMO),A
+        LD HL,(FRAMES)          ; DEMOLEN frames from now
+        LD DE,DEMOLEN
+        OR A
+        SBC HL,DE
+        LD (DEMOT),HL
+        CALL RND
+        AND 7
+        LD (LEVEL),A
+        LD A,1
+        LD (LIVES),A
+        LD A,$99
+        LD (NEXTBON),A
+        XOR A
+        LD (SCORE),A
+        LD (SCORE+1),A
+        LD (SCORE+2),A
+        JP NG2
+ENDDEMO:
+        XOR A
+        LD (DEMO),A
+        JP TITLE
 
 
 ; ===========================================================================
@@ -2205,6 +3239,12 @@ CS3:    PUSH BC
         LD E,(HL)               ; drawn lane
         INC HL
         LD D,(HL)               ; drawn depth
+        LD A,C
+        CP 7
+        LD A,D
+        JR NZ,CS3a
+        LD D,0                  ; sparking: box reaches the rim
+CS3a:   ADD A,2
         PUSH BC
         CALL EBOX
         POP BC
@@ -2227,10 +3267,10 @@ CS4:    POP HL
         LD A,14                 ; yellow
         JP PAINTBOX
 
-; box around an enemy: lane E, depths D..D+2
-EBOX:   CALL BOXINIT
-        LD A,D
-        ADD A,2
+; box around an enemy: lane E, depths D..A
+EBOX:   PUSH AF
+        CALL BOXINIT
+        POP AF
         CP 32
         JR C,EB1
         LD A,31
@@ -2244,55 +3284,32 @@ EB1:    LD (BTMP),A
         CALL PTADDR
         JP BOX2
 
-; box around the claw on lane E: rim edges and points outside them
-CBOX:   CALL BOXINIT
-        LD D,0
-        PUSH DE
-        CALL PTADDR
-        LD (OPTR),HL
-        CALL BOX2
-        POP DE
-        LD D,3
-        CALL PTADDR             ; HL -> inner edge points
-        LD DE,(OPTR)            ; DE -> rim edge points
-        LD B,2
-CB1:    PUSH BC
-        PUSH HL
-        PUSH DE
-        LD A,(HL)
-        LD (TIX),A              ; inner x
+; box around the claw on lane E: its lane to depth 3, widened 12 pixels
+; each way to take in the parts outside the rim
+CBOX:   LD D,0
+        LD A,3
+        CALL EBOX
+        LD HL,BX0
+        CALL CB1                ; BX0, BY0 down by 12
+        CALL CB1
+CB2:    LD A,(HL)               ; BX1, BY1 up by 12
+        ADD A,12
+        JR NC,CB3
+        LD A,255
+CB3:    LD (HL),A
         INC HL
         LD A,(HL)
-        LD (TIY),A              ; inner y
-        LD A,(DE)
-        LD (TRX),A              ; rim x
-        INC DE
-        LD A,(DE)
-        LD (TRY),A              ; rim y
-        LD A,(TIX)
-        LD E,A
-        LD A,(TRX)
-        CALL REFL
-        LD (OX0),A
-        LD A,(TIY)
-        LD E,A
-        LD A,(TRY)
-        CALL REFL
-        CP 10
-        JR NC,CB2
-        LD A,10
-CB2:    LD C,A
-        LD A,(OX0)
-        LD B,A
-        CALL BOXPT
-        POP DE
-        POP HL
+        ADD A,12
+        JR NC,CB4
+        LD A,255
+CB4:    LD (HL),A
+        RET
+CB1:    LD A,(HL)
+        SUB 12
+        JR NC,CB5
+        XOR A
+CB5:    LD (HL),A
         INC HL
-        INC HL
-        INC DE
-        INC DE
-        POP BC
-        DJNZ CB1
         RET
 
 BOXINIT:
@@ -2355,14 +3372,14 @@ PB1:    LD A,(HL)
         INC A                   ; never paint the score band
         LD (BY0),A
 PB2:    LD A,(BY1)
-        CP 24
+        CP NBANDS
         JR C,PB3
-        LD A,23
+        LD A,NBANDS-1
         LD (BY1),A
 PB3:    POP AF
         CALL FILLBOX
         LD A,(NPAINT)
-        CP 10
+        CP 9
         RET NC
         INC A
         LD (NPAINT),A
@@ -2410,7 +3427,8 @@ FB2:    LD (HL),A
 ; player explosion
 BURST:  LD A,(PLANE)
         LD E,A
-        LD D,0
+        LD A,(BDEPTH)
+        LD D,A
         LD A,4
         CALL LANEPT
         LD (BCX),BC
@@ -2435,9 +3453,9 @@ BU2:    PUSH BC
         LD C,A
         LD A,(LY0)
         CALL ADDCL
-        CP 192
+        CP SCRH
         JR C,BU3
-        LD A,191
+        LD A,SCRH-1
 BU3:    LD (LY1),A
         PUSH HL
         CALL LINE
@@ -2463,29 +3481,55 @@ AC1:    ADD A,C
         XOR A
         RET
 
-; dive down the tube at the end of a level
+; dive down the tube at the end of a level.  You can steer; touching a
+; spine kills you (carry set).
 WARP:   LD A,(PLANE)
         LD B,0
         LD HL,SC_CLAW
-        CALL DRAWOBJ            ; remove claw
-        LD B,0
-WA1:    PUSH BC
-        LD A,(PLANE)
-        LD HL,SC_CLAW
-        CALL DRAWOBJ
-        LD B,1
-        CALL DELAYF
-        POP BC
-        PUSH BC
-        LD A,(PLANE)
-        LD HL,SC_CLAW
-        CALL DRAWOBJ
-        POP BC
-        INC B
-        LD A,B
-        CP 30
-        JR NZ,WA1
+        CALL DRAWOBJ            ; remove the claw from the rim
+        XOR A
+        LD (DIVEZ),A
+        LD (PREVDIR),A
+        CALL DIVEDRAW
+WA1:    CALL WAITF
+        CALL DIVEDRAW           ; erase
+        CALL READKEYS
+        LD (KEYS),A
+        CALL MOVECLAW
+        LD A,(DIVEZ)
+        ADD A,12
+        JR C,WA9
+        LD (DIVEZ),A
+        CALL DIVEDRAW           ; draw at the new place
+        LD A,(PLANE)            ; spine in this lane at this depth?
+        LD E,A
+        LD D,0
+        LD HL,SPINE
+        ADD HL,DE
+        LD A,(DIVEZ)
+        CP (HL)
+        JR C,WA1
+        LD A,(DIVEZ)            ; caught
+        RRCA
+        RRCA
+        RRCA
+        AND 31
+        LD (BDEPTH),A
+        CALL BURST
+        SCF
         RET
+WA9:    OR A
+        RET
+DIVEDRAW:
+        LD A,(DIVEZ)
+        RRCA
+        RRCA
+        RRCA
+        AND 31
+        LD B,A
+        LD A,(PLANE)
+        LD HL,SC_CLAW
+        JP DRAWOBJ
 
 ; ===========================================================================
 ;  TIMING, RANDOM, COLOUR
@@ -2544,7 +3588,7 @@ SCT1:   LD A,(HL)
         POP HL
         INC B
         LD A,B
-        CP 24
+        CP NBANDS
         JR NZ,SCT1
         RET
 
@@ -2558,6 +3602,13 @@ M       MACRO a,d
 L       MACRO a,d
         DB a*8+d
         ENDM
+SC_FLIPR: M 5,0 : L 8,2 : L 8,0 : L 5,2 : L 5,0 : DB $FF
+SC_FLIPL: M 3,0 : L 0,2 : L 0,0 : L 3,2 : L 3,0 : DB $FF
+SC_DRILL: M 2,2 : L 4,0 : L 6,2 : M 4,0 : L 4,3 : DB $FF
+SC_ROLL:  M 2,0 : L 6,0 : L 8,1 : L 6,2 : L 2,2 : L 0,1 : L 2,0 : DB $FF
+SC_SPRK:  M 2,0 : L 6,2 : M 6,0 : L 2,2 : M 4,0 : L 4,2 : DB $FF
+SC_SPARK: M 4,4 : L 2,3 : L 6,2 : L 2,1 : L 4,0 : DB $FF
+SCRTAB:   DW SC_FLIP,SC_TANK,SC_BUL,SC_DRILL,SC_ROLL,SC_SPRK
 SC_CLAW:  M 1,0 : L 0,7 : L 4,5 : L 8,7 : L 7,0 : M 2,6 : L 4,7 : L 6,6 : DB $FF
 SC_FLIP:  M 1,0 : L 7,2 : L 7,0 : L 1,2 : L 1,0 : DB $FF
 SC_TANK:  M 4,0 : L 7,1 : L 4,2 : L 1,1 : L 4,0 : L 4,2 : DB $FF
@@ -2568,30 +3619,23 @@ BURSTTAB: DB 0,-22, 15,-15, 22,0, 15,15, 0,22, -15,15, -22,0, -15,-15
 ; ink colour for each cycle of 16 levels (Chroma81 colour numbers)
 COLTAB:   DB 9,10,14,13,12,11,15,9
 
-TITLECOL: DB 10,14,12,13,9,11        ; title bands (rainbow)
-          DB 15,15,15,15,15,15,15,15 ; instructions
-          DB 14,14,14,14             ; press space
-          DB 13,13                   ; info lines
-          DB 14,12                   ; high score, mode
-          DB 12,15                   ; mode, copyright
+TITLECOL: DB 10,14,12,13,9,11,15,15,15,15,15,15,15,14,14,14,13,13,14,12,12,15
+INSTCOL:  DB 13,13,13,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,14
 
 S_TITLE:  DB "ZEMPEST",0
+TPOS:     DB 28,12, 29,12, 28,13, 0
 S_PRESS:  DB "PRESS SPACE TO PLAY",0
-S_INST:   DB 54,40,2,2,"Z  ROTATE LEFT",0
-          DB 76,40,2,2,"X  ROTATE RIGHT",0
-          DB 98,40,2,2,"SPACE  FIRE",0
-          DB 144,20,1,1,"SHOOT EVERYTHING THAT CLIMBS THE WEB",0
-          DB 154,68,1,1,"PRESS S FOR SETTINGS",0
-          DB 184,68,1,1,"(C) 2026 SIMON ROUND",0
+S_INST:   DB 56,38,2,2,"I  INSTRUCTIONS",0
+          DB 78,62,2,2,"S  SETTINGS",0
+          DB 168,68,1,1,"(C) 2026 SIMON ROUND",0
           DB $FF
-S_COL:    DB "WRX HI-RES  CHROMA81 COLOUR",0
-S_MONO:   DB "WRX HI-RES  MONOCHROME",0
+S_COL:    DB "CHROMA81 COLOUR",0
+S_MONO:   DB "MONOCHROME",0
 S_HI:     DB "HI-SCORE ",0
 S_GAMEOVER: DB "GAME OVER",0
 S_SCORE:  DB "SCORE ",0
 S_NEWHI:  DB "NEW HIGH SCORE!",0
 S_LEVEL:  DB "LEVEL ",0
-S_LV:     DB "LEVEL ",0
 
 ; ---- settings ----
 SET_SPD:  DB 2                  ; 0 very slow .. 4 very fast
@@ -2600,13 +3644,17 @@ SET_LIV:  DB 3                  ; 1..9
 SET_WEB:  DB 0                  ; starting web 0..15
 SET_FIRE: DB 2                  ; 0 off, 1 low, 2 normal, 3 high
 SET_REP:  DB 1                  ; key repeat 0 slow, 1 normal, 2 fast
-SETLIM:   DB 0,4, 0,2, 1,9, 0,15, 0,3, 0,2
+SET_POS:  DB 6                  ; picture position 0..14
+SET_HZ:   DB 0                  ; 0 = 50 Hz, 1 = 60 Hz
 REPTAB:   DB 32,20, 24,14, 18,9 ; key repeat delay, rate (frames)
 RDELAY:   DB 24
 RRATE:    DB 14
 BULSPD:   DW $0500
 LASTKC:   DB $FF
-VALTABS:  DW V_SPD,V_ENM,0,0,V_FIRE,V_REP
+VALTABS:  DW V_SPD,V_ENM,0,0,V_FIRE,V_REP,0,V_HZ
+V_HZ:     DW S_50,S_60
+S_50:     DB "50HZ",0
+S_60:     DB "60HZ",0
 V_SPD:    DW S_VSLOW,S_SLOW,S_NORMAL,S_FAST,S_VFAST
 V_ENM:    DW S_FEWER,S_NORMAL,S_MORE
 V_FIRE:   DW S_OFF,S_LOW,S_NORMAL,S_HIGH
@@ -2623,36 +3671,52 @@ S_LOW:    DB "LOW",0
 S_HIGH:   DB "HIGH",0
 S_SETTINGS: DB "SETTINGS",0
 S_SETLIST:
-          DB 44,8,2,2,"1 SPEED",0
-          DB 64,8,2,2,"2 ENEMIES",0
-          DB 84,8,2,2,"3 LIVES",0
-          DB 104,8,2,2,"4 START WEB",0
-          DB 124,8,2,2,"5 ENEMY FIRE",0
-          DB 144,8,2,2,"6 KEY REPEAT",0
-          DB 170,29,1,1,"PRESS 1-6 TO CHANGE  S TO RETURN",0
-          DB 182,26,1,1,"SPEED AND ENEMIES AFFECT EVERY WAVE",0
+          DB 30,8,2,2,"1 SPEED",0
+          DB 45,8,2,2,"2 ENEMIES",0
+          DB 60,8,2,2,"3 LIVES",0
+          DB 75,8,2,2,"4 START WEB",0
+          DB 90,8,2,2,"5 ENEMY FIRE",0
+          DB 105,8,2,2,"6 KEY REPEAT",0
+          DB 120,8,2,2,"7 SCREEN POS",0
+          DB 135,8,2,2,"8 TV",0
+          DB 168,29,1,1,"PRESS 1-8 TO CHANGE  S TO RETURN",0
           DB $FF
-SETCOL:   DB 13,13,13,13             ; heading
-          DB 15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15   ; options
-          DB 14,14,14                ; help
+SETCOL:   DB 13,13,13,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,14
 
 ; colours: flipper red, tanker magenta, enemy bullet white (claw is yellow)
-ENEMYCOL: DB 10,11,15
+ENEMYCOL: DB 10,11,15,13,12,15,15     ; bowtie, carrier, bullet, driller, roller, sparker x2
 COLDIRTY: DB 0
 COLTICK:  DB 0
 NPAINT:   DB 0
-PAINTL:   DS 40,0
 BX0:      DB 0              ; box: BX0,BY0,BX1,BY1 adjacent
 BY0:      DB 0
 BX1:      DB 0
 BY1:      DB 0
 BTMP:     DB 0,0
 FCOL:     DB 0
-OPTR:     DW 0
-TIX:      DB 0
-TIY:      DB 0
-TRX:      DB 0
-TRY:      DB 0
+
+S_ZAP:    DB "ZAP ",0
+S_LEFT:   DB "LEFT ",0
+S_DEMO:   DB "DEMO",0
+S_BONUS:  DB "BONUS ",0
+S_PAUSED: DB "PAUSED",0
+S_IFOOT:  DB "SPACE NEXT PAGE  I RETURN  PAGE ",0
+; sound effects: AY register, value ... $FF
+DRILLPROB: DB 0                  ; these follow TANKPROB in SPAWN order
+ROLLPROB: DB 0
+SPARKPROB: DB 0
+ZAPS:     DB 2
+PREVZAP:  DB 0
+DEMO:     DB 0
+DEMOT:    DW 0
+DEMOTAP:  DB 0
+IDLE:     DB 0
+IPAGE:    DB 0
+TGTPTR:   DW 0
+DLN:      DB 0
+DIVEZ:    DB 0
+BDEPTH:   DB 0
+BONUSB:   DB 0,0,0
 
 ; ---- variables ----
 TX:     DB 0                    ; text position (TX,TY adjacent)
@@ -2682,6 +3746,9 @@ PE0:    DW 0
 PC0:    DW 0
 PE1:    DW 0                    ; PE0, PC0, PE1 must stay adjacent (SELPT)
 CPT:    DB 0,0
+EDGEBUF: DS 4,0
+PFRAC:  DB 0
+MC:     DB 0
 PS:     DB 0
 PPTR:   DW 0
 DPTR:   DW 0
@@ -2727,18 +3794,27 @@ CLANE:  DB 0
 CLO:    DB 0
 CHI:    DB 0
 BCX:    DW 0
-NUMBUF: DS 8,0
-CBUF:   DS 8,0
-ENEMY:  DS MAXE*ESIZE,0
-SHOTS:  DS MAXS*SSIZE,0
 
         INCLUDE "wrx.inc"
         INCLUDE "shapes.inc"
         INCLUDE "font.inc"
+        INCLUDE "text.inc"
         INCLUDE "ptail.inc"
 
-PROJ    EQU (last+$FF)&$FF00    ; 17 x 32 projected points (1088 bytes)
-        ASSERT PROJ+1088 <= HSCR
+PROJ    EQU last+4    ; 17 x 32 projected points (1088 bytes)
+        ASSERT PROJ+306 <= HSCR
+; uninitialised work areas, between the line table and the stack
+BSS     EQU LTAB+SCRH*2
+ENEMY   EQU BSS
+SHOTS   EQU ENEMY+MAXE*ESIZE
+PAINTL  EQU SHOTS+MAXS*SSIZE
+CBUF    EQU PAINTL+36
+NUMBUF  EQU CBUF+10
+SPINE   EQU NUMBUF+8
+DSPINE  EQU SPINE+16
+BSSEND  EQU DSPINE+16
+        ASSERT BSSEND <= BSSTOP
+        DISPLAY "free bytes below bitmap: ",/D,HSCR-(PROJ+306)
         DISPLAY "code ends at ",/H,last,"  PROJ at ",/H,PROJ
         IFDEF OUTNAME
         SAVEBIN OUTNAME,$4009,last-$4009

@@ -31,10 +31,15 @@ COORDS  DW 0
 PR_CC   DB $BC
 S_POSN  DB 33,24
 CDFLAG  DB $40
-PRBUFF  BLOCK 32,0
-        DB $76
-MEMBOT  BLOCK 30,0
-        DW 0
+; The printer buffer, calculator memory and spare bytes ($403C-$407C,
+; 65 bytes) are not used by the game, so they hold some of its tables.
+PRBUFF
+MEMBOT  EQU $405D
+FTAB:   DB 0,0,0, 0,1,2, 0,1,1, 1,0,2, 1,1,0, 1,2,2, 1,2,1, 2,1,2, 2,2,0
+SETLIM: DB 0,4, 0,2, 1,9, 0,15, 0,3, 0,2, 0,14, 0,1, 0,1
+SCORETAB: DW $0150,$0100,$0000,$0050,$0250,$0200
+MASKTAB: DB $80,$40,$20,$10,$08,$04,$02,$01
+        ASSERT $ == $407D
 ; ---- BASIC line 1: REM <machine code> ----
 line1:  DB 0,1
         DW line1end-line1-4
