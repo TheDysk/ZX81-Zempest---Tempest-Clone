@@ -2,7 +2,8 @@
 ;  ZEMPEST - an original vector tube shooter for the Sinclair ZX81
 ;  (C) 2026 SIMON ROUND - THEDYSK AT GMAIL.COM          MIT licence
 ;
-;  WRX 256x176 hi-res, optional Chroma81 colour, 16K RAM, no sound.
+;  WRX 256x176 hi-res, optional Chroma81 colour, optional AY sound (ZON X
+;  ports, off by default), 16K RAM.
 ;  Assemble with sjasmplus:   sjasmplus zempest.asm   ->  zempest.p
 ;  Debug builds: -DSTARTLV=n (start web n+1), -DTESTLANE (enemies spawn in
 ;  the claw's lane), -DTICKS (count updates), -DOUTNAME='"x.p"'.
@@ -30,7 +31,9 @@
 ;                     spines, pause, demo
 ;    OBJECT COLOURS   Chroma81 colour boxes
 ;    EFFECTS          explosion, the dive
-;    TIMING, RANDOM   frame waits, random numbers, band colours
+;    TIMING           frame waits
+;    SOUND            AY sound effects (SFX, SNDSTEP)
+;    RANDOM           random numbers, band colours
 ;    DATA             scripts, tables, strings, settings, variables
 ;
 ;  COORDINATES
@@ -294,7 +297,6 @@ RS1:    LD (HL),A
         DJNZ RS1
         XOR A
         LD (PDEAD),A
-        LD (MOVECOOL),A
         LD (PREVDIR),A
         LD (FIRECOOL),A
         LD A,3
@@ -590,10 +592,10 @@ IP4:    LD (IPAGE),A
 ; ===========================================================================
 
 ; ---------------------------------------------------------------------------
-; SETTINGS - Settings screen (S on the title). Lists settings 1-8 with their
-;   values; a new press of keys 1-8 steps that setting (NEXTSET) and
+; SETTINGS - Settings screen (S on the title). Lists settings 1-9 with their
+;   values; a new press of keys 1-9 steps that setting (NEXTSET) and
 ;   redraws its value (DRAWVAL); S returns to the title. Key codes:
-;   1-5 = 24-28, 8/7/6 = 34/35/36 (9 is ignored).
+;   1-5 = 24-28, 9/8/7/6 = 33/34/35/36.
 ;   Uses: all
 ; ---------------------------------------------------------------------------
 SETTINGS:
@@ -615,7 +617,7 @@ SEW0:   PUSH BC
         POP BC
         INC B
         LD A,B
-        CP 8
+        CP 9
         JR NZ,SEW0
         CALL SETXOR
         LD A,$FF
@@ -635,11 +637,10 @@ SEWLP:   LD B,1
         JR C,SEW1
         SUB 9                   ; keys 9,8,7,6 = codes 33-36
         JR C,SEWLP
-        JR Z,SEWLP              ; (9 is not used)
         CP 4
         JR NC,SEWLP
         NEG
-        ADD A,8                 ; 9->8, 8->7, 7->6, 6->5
+        ADD A,8                 ; 9->8, 8->7, 7->6, 6->5 (setting numbers)
 SEW1:   LD B,A
         PUSH BC
         CALL NEXTSET
@@ -650,7 +651,7 @@ SEW1:   LD B,A
 ; ---------------------------------------------------------------------------
 ; NEXTSET - Advance setting B to its next value, wrapping from max back to min
 ;   (limits in SETLIM), then apply the settings (APPLYSET).
-;   In:   B = setting number 0-7
+;   In:   B = setting number 0-8
 ;   Uses: AF, BC, DE, HL
 ; ---------------------------------------------------------------------------
 NEXTSET:
@@ -719,7 +720,7 @@ AS1:    LD (MARGIN),A
 ;   (right-hand column, row y = 30 + 15*B). Numeric settings (lives,
 ;   start web, screen position) are printed as numbers, the rest as
 ;   text from VALTABS.
-;   In:   B = setting number 0-7
+;   In:   B = setting number 0-8
 ;   Uses: all
 ; ---------------------------------------------------------------------------
 DRAWVAL:
@@ -2443,7 +2444,8 @@ BONUSCHK:
         LD (LIVES),A
 BC1:    LD A,3
         LD (HUDDIRTY),A
-        RET
+        LD A,FX_LIFE
+        JP SFX
 
 ; ===========================================================================
 ;  INPUT
@@ -2638,7 +2640,8 @@ IN6:    LD (HL),1
         LD (HL),0
         LD A,2
         LD (FIRECOOL),A
-        RET
+        LD A,FX_FIRE
+        JP SFX
 
 ; ---------------------------------------------------------------------------
 ; NEXTLANE - The lane next to A in direction C. Closed webs wrap round; open
@@ -3496,9 +3499,7 @@ CL4:    LD A,(HL)
         CP E
         JR C,CL8
         CALL HITENEMY
-        LD HL,(COP)
-        LD (HL),0
-        JR CLNEXT
+        JR CLHIT
 CL8:    LD DE,ESIZE
         ADD HL,DE
         DJNZ CL4
@@ -3521,10 +3522,12 @@ CL8:    LD DE,ESIZE
         JR C,CLS2
 CLS1:   LD A,255
 CLS2:   LD (HL),A
-        LD HL,(COP)
-        LD (HL),0
         LD DE,$0010
         CALL ADDSC
+CLHIT:  LD HL,(COP)             ; the shot is used up
+        LD (HL),0
+        LD A,FX_HIT
+        CALL SFX
 CLNEXT: LD HL,(COP)
         LD DE,SSIZE
         ADD HL,DE
@@ -3595,6 +3598,8 @@ ZAPPER: LD A,(ZAPS)
         RET Z
         DEC A
         LD (ZAPS),A
+        LD A,FX_ZAP
+        CALL SFX
         LD HL,HUDDIRTY
         SET 1,(HL)
         LD A,(ZAPS)
@@ -3728,7 +3733,8 @@ PAUSE:  CALL PAUSETXT
 PS1:    CALL KEYCODE            ; wait for H to be let go
         CP K_H
         JR Z,PS1
-PS2:    CALL KEYCODE
+PS2:    CALL SNDSTEP            ; let any sound fade out
+        CALL KEYCODE
         CP K_Q
         JR Z,PSQ
         CP K_H
@@ -4071,7 +4077,11 @@ FB2:    LD (HL),A
 ;   flashed 12 times, then a short pause.
 ;   Uses: all
 ; ---------------------------------------------------------------------------
-BURST:  LD A,(PLANE)
+BURST:  LD A,FX_BOOM
+        CALL SFX
+        LD A,FX_WAIL
+        CALL SFX
+        LD A,(PLANE)
         LD E,A
         LD A,(BDEPTH)
         LD D,A
@@ -4139,7 +4149,9 @@ AC1:    ADD A,C
 ;   Out:  carry = caught on a spine
 ;   Uses: all
 ; ---------------------------------------------------------------------------
-WARP:   LD A,(PLANE)
+WARP:   LD A,FX_DIVE
+        CALL SFX
+        LD A,(PLANE)
         LD B,0
         LD HL,SC_CLAW
         CALL DRAWOBJ            ; remove the claw from the rim
@@ -4209,19 +4221,164 @@ WF1:    LD A,(FRAMES)
         CP 2
         JR C,WF1
         LD (HL),B
-        RET
+        JP SNDSTEP
 
 ; ---------------------------------------------------------------------------
-; DELAYF - Wait B frames.
+; DELAYF - Wait B frames (stepping the sound effects every frame).
 ;   In:   B = frames
 ;   Uses: AF, BC
 ; ---------------------------------------------------------------------------
-DELAYF: LD A,(FRAMES)
+DELAYF: CALL SNDSTEP
+        LD A,(FRAMES)
         LD C,A
 DF1:    LD A,(FRAMES)
         CP C
         JR Z,DF1
         DJNZ DELAYF
+        RET
+
+; ===========================================================================
+;  SOUND (AY chip, ZON X ports; off unless SET_SND = 1)
+; ===========================================================================
+; Every register write goes to both ZON X port pairs: $CF/$0F (ZON X-81,
+; ZXpand+, MrX) and $DF/$1F (ZON X, MrX). The SD81 Booster and OpenSpand
+; answer to both. Two voices: voice 0 = tone on channel A, voice 1 = noise
+; on channel B. Each voice is 3 bytes: pitch p, sweep (added to p every
+; frame), frames left. Tone period = p*4, noise period = p/8, volume =
+; 2 * frames left (at most 15), so every effect fades out by itself.
+; Effects are stepped by FRAMES (from WAITF and DELAYF), so they keep the
+; same length however busy the game is. With sound off nothing is written
+; to any port.
+
+; ---------------------------------------------------------------------------
+; SFX - Start sound effect A (FX_ numbers) on its voice, replacing whatever
+;   that voice was playing. Does nothing when sound is off.
+;   In:   A = effect number
+;   Uses: AF, BC, DE (HL kept)
+; ---------------------------------------------------------------------------
+SFX:    PUSH HL
+        LD HL,SET_SND
+        INC (HL)
+        DEC (HL)
+        JR Z,SFX9
+        LD E,A
+        ADD A,A
+        ADD A,E                 ; 3 bytes per effect
+        LD E,A
+        LD D,0
+        LD HL,SFXTAB
+        ADD HL,DE
+        LD DE,VOICE0
+        CP FX_HIT*3             ; effects from FX_HIT on use the noise voice
+        JR C,SFX1
+        LD DE,VOICE1
+SFX1:   LDI                     ; pitch, sweep, length
+        LDI
+        LDI
+SFX9:   POP HL
+        RET
+
+; ---------------------------------------------------------------------------
+; SNDSTEP - Advance both voices by the frames passed since the last call
+;   (at most 15) and write them to the AY. Returns at once when sound is
+;   off.
+;   Uses: AF, DE, HL (BC kept)
+; ---------------------------------------------------------------------------
+SNDSTEP:
+        LD A,(SET_SND)
+        OR A
+        RET Z
+        PUSH BC
+        LD HL,SNDF
+        LD A,(FRAMES)
+        LD C,(HL)
+        LD (HL),A
+        LD B,A
+        LD A,C
+        SUB B                   ; frames passed (FRAMES counts down)
+        AND 15                  ; (a long gap just wraps)
+        JR Z,SN3
+        LD B,A
+SN2:    LD HL,VOICE0
+        CALL VSTEP
+        LD HL,VOICE1
+        CALL VSTEP
+        DJNZ SN2
+SN3:    LD A,(VOICE0)           ; channel A tone period = p*4
+        LD L,A
+        LD H,0
+        ADD HL,HL
+        ADD HL,HL
+        LD E,L
+        XOR A
+        CALL AYW
+        LD E,H
+        LD A,1
+        CALL AYW
+        LD A,(VOICE0+2)
+        LD C,8                  ; channel A volume
+        CALL AYVOL
+        LD A,(VOICE1)           ; noise period = p/8
+        RRCA
+        RRCA
+        RRCA
+        AND 31
+        LD E,A
+        LD A,6
+        CALL AYW
+        LD A,(VOICE1+2)
+        LD C,9                  ; channel B volume
+        CALL AYVOL
+        LD E,%00101110          ; mixer: tone A and noise B only
+        LD A,7
+        CALL AYW
+        POP BC
+        RET
+
+; ---------------------------------------------------------------------------
+; VSTEP - One frame of a voice: if it is playing, count down its frames and
+;   add the sweep to its pitch.
+;   In:   HL -> voice (pitch, sweep, frames left)
+;   Uses: AF, HL
+; ---------------------------------------------------------------------------
+VSTEP:  INC HL
+        INC HL
+        LD A,(HL)
+        OR A
+        RET Z
+        DEC (HL)
+        DEC HL
+        LD A,(HL)
+        DEC HL
+        ADD A,(HL)
+        LD (HL),A
+        RET
+
+; ---------------------------------------------------------------------------
+; AYVOL - Write volume min(15, 2 * frames left) to AY register C.
+;   In:   A = frames left, C = register
+;   Uses: AF, D, E
+; ---------------------------------------------------------------------------
+AYVOL:  ADD A,A
+        CP 16
+        JR C,AV1
+        LD A,15
+AV1:    LD E,A
+        LD A,C
+
+; ---------------------------------------------------------------------------
+; AYW - Write E to AY register A on both ZON X port pairs.
+;   In:   A = register, E = value
+;   Uses: AF, D
+; ---------------------------------------------------------------------------
+AYW:    LD D,A
+        OUT ($CF),A
+        LD A,E
+        OUT ($0F),A
+        LD A,D
+        OUT ($DF),A
+        LD A,E
+        OUT ($1F),A
         RET
 
 ; ---------------------------------------------------------------------------
@@ -4322,7 +4479,11 @@ S_MONO:   DB "MONOCHROME",0
 S_HI:     DB "HI-SCORE ",0
 S_GAMEOVER: DB "GAME OVER",0
 S_SCORE:  DB "SCORE ",0
+        IFDEF TICKS                 ; (the update counter needs the room)
+S_NEWHI:  DB "NEW HI",0
+        ELSE
 S_NEWHI:  DB "NEW HIGH SCORE!",0
+        ENDIF
 S_LEVEL:  DB "LEVEL ",0
 
 ; ---- settings (stay set until the game is reloaded) ------------------------
@@ -4334,13 +4495,15 @@ SET_FIRE: DB 2                  ; 0 off, 1 low, 2 normal, 3 high
 SET_REP:  DB 1                  ; key repeat 0 slow, 1 normal, 2 fast
 SET_POS:  DB 6                  ; picture position 0..14
 SET_HZ:   DB 0                  ; 0 = 50 Hz, 1 = 60 Hz
+SET_SND:  DB 0                  ; sound effects 0 = off (default), 1 = on
 REPTAB:   DB 32,20, 24,14, 18,9 ; key repeat delay, rate (frames) for slow/normal/fast
 RDELAY:   DB 24                 ; current key repeat delay (frames)
 RRATE:    DB 14                 ; current key repeat rate (frames)
 BULSPD:   DW $0500              ; enemy bullet speed (8.8), set per level
 LASTKC:   DB $FF                ; last key code on menu screens (new presses only)
 ; value names for each setting (0 = shown as a number instead)
-VALTABS:  DW V_SPD,V_ENM,0,0,V_FIRE,V_REP,0,V_HZ
+VALTABS:  DW V_SPD,V_ENM,0,0,V_FIRE,V_REP,0,V_HZ,V_SND
+V_SND:    DW S_OFF,S_ON
 V_HZ:     DW S_50,S_60
 S_50:     DB "50HZ",0
 S_60:     DB "60HZ",0
@@ -4356,6 +4519,7 @@ S_VFAST:  DB "V.FAST",0
 S_FEWER:  DB "FEWER",0
 S_MORE:   DB "MORE",0
 S_OFF:    DB "OFF",0
+S_ON:     DB "ON",0
 S_LOW:    DB "LOW",0
 S_HIGH:   DB "HIGH",0
 S_SETTINGS: DB "SETTINGS",0
@@ -4368,7 +4532,8 @@ S_SETLIST:
           DB 105,8,2,2,"6 KEY REPEAT",0
           DB 120,8,2,2,"7 SCREEN POS",0
           DB 135,8,2,2,"8 TV",0
-          DB 168,29,1,1,"PRESS 1-8 TO CHANGE  S TO RETURN",0
+          DB 150,8,2,2,"9 SOUND",0
+          DB 168,50,1,1,"1-9 TO CHANGE  S TO RETURN",0
           DB $FF
 ; band colours for the settings screen
 SETCOL:   DB 13,13,13,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,14
@@ -4393,6 +4558,26 @@ S_DEMO:   DB "DEMO",0
 S_BONUS:  DB "BONUS ",0
 S_PAUSED: DB "PAUSED",0
 S_IFOOT:  DB "SPACE NEXT PAGE  I RETURN  PAGE ",0
+
+; ---- sound effects (see SFX): pitch, sweep per frame, frames ---------------
+; tone voice first, then the noise voice (from FX_HIT on)
+FX_FIRE EQU 0
+FX_ZAP  EQU 1
+FX_LIFE EQU 2
+FX_DIVE EQU 3
+FX_WAIL EQU 4
+FX_HIT  EQU 5
+FX_BOOM EQU 6
+SFXTAB:   DB 20,6,6             ; shot: a short falling blip
+          DB 200,-5,36          ; zapper: rising whoop
+          DB 60,-3,16           ; extra life: rising chirp
+          DB 30,4,50            ; dive: long falling tone
+          DB 30,5,40            ; claw destroyed: falling wail...
+          DB 40,16,10           ; enemy or spine hit: noise burst
+          DB 80,2,40            ; ...and a long rumble
+VOICE0:   DB 0,0,0              ; tone voice: pitch, sweep, frames left
+VOICE1:   DB 0,0,0              ; noise voice
+SNDF:     DB 0                  ; FRAMES at the last SNDSTEP
 
 ; ---- game state -------------------------------------------------------------
 DRILLPROB: DB 0                 ; chances out of 256 for each new enemy; SPAWN
@@ -4458,7 +4643,6 @@ PLANE:  DB 0                    ; claw lane
 PDLANE: DB $FF                  ; claw lane drawn ($FF = not drawn)
 PDEAD:  DB 0                    ; 1 = caught this update
 KEYS:   DB 0                    ; this update's keys (GETKEYS format)
-MOVECOOL: DB 0                  ; (unused, kept for layout)
 PREVDIR: DB 0                   ; direction keys last update
 REPF:   DB 0                    ; FRAMES value of the next key repeat
 FIRECOOL: DB 0                  ; updates before the next shot

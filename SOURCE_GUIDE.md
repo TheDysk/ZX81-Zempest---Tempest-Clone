@@ -79,7 +79,7 @@ of 14 NOPs before the first line, moving the picture 8 pixels per NOP.
 | $4082 | Machine code and data, inside BASIC line 1's REM |
 | `last` | End of the `.P` file (BASIC lines 2 and 10, display file, variables) |
 | `PROJ` = `last`+4 | The web projected at depths 0,4,8…32: 9 rows of 17 points (306 bytes) |
-| `HSCR` ($6440) | Bitmap: 176 rows × 32 bytes, rows 32-byte aligned |
+| `HSCR` ($6460) | Bitmap: 176 rows × 32 bytes, rows 32-byte aligned |
 | `LBUFS` | 22 line buffers × 36 bytes |
 | `LTAB` | 176 return addresses |
 | `BSS` | Work areas: `ENEMY`, `SHOTS`, `PAINTL`, `CBUF`, `NUMBUF`, `SPINE`, `DSPINE` |
@@ -190,7 +190,37 @@ update:
 
 Without a Chroma81, `COLOURS` and `SETBANDS` do nothing.
 
-## 10. Text
+## 10. Sound
+
+Sound is optional and **off by default** (setting 9, `SET_SND`). While it is off,
+`SFX` and `SNDSTEP` return at once and no port is ever written.
+
+- **Ports.** `AYW` writes one AY register to both ZON X port pairs, $CF/$0F and
+  $DF/$1F. Between them these reach the ZON X-81, ZON X, ZXpand+, MrX, SD81 Booster and
+  OpenSpand.
+- **Voices.** There are two: `VOICE0` is a tone on channel A and `VOICE1` is noise on
+  channel B. Each is 3 bytes: pitch *p*, a sweep added to *p* every frame, and frames
+  left. The tone period is *p*×4 and the noise period *p*/8. The volume is
+  min(15, 2 × frames left), so every effect fades out by itself and no note can hang.
+- **Effects.** `SFX` copies one entry of `SFXTAB` (pitch, sweep, length) into its voice.
+  Effects numbered from `FX_HIT` on use the noise voice.
+
+  | Effect | Started in | Sound |
+  |---|---|---|
+  | `FX_FIRE` | `INPUT` | Short falling blip |
+  | `FX_HIT` | `COLLIDE` (enemy or spine) | Noise burst |
+  | `FX_ZAP` | `ZAPPER` | Rising whoop |
+  | `FX_LIFE` | `BONUSCHK` | Rising chirp |
+  | `FX_DIVE` | `WARP` | Long falling tone |
+  | `FX_WAIL` + `FX_BOOM` | `BURST` | Falling wail over a rumble |
+
+- **Timing.** `SNDSTEP` runs from `WAITF`, from every frame of `DELAYF` and from the
+  pause loop. It steps the voices by the number of frames that have passed (from
+  `FRAMES`) and then writes the registers, so effects last the same time however busy
+  the game is. It is never called from the display routine, because a variable delay
+  there would move the vertical sync.
+
+## 11. Text
 
 - **Font:** `PRINT` draws text with a vector stroke font on a 5×7 grid. Each glyph
   byte is a point: bit 7 = move, bits 6–4 = x, bits 3–0 = y. `FONTTAB` gives each
@@ -199,7 +229,7 @@ Without a Chroma81, `COLOURS` and `SETBANDS` do nothing.
   A byte of $80 + *n* in any string prints dictionary word *n*.
 - **Data files:** `gen_font.py` and `gen_text.py` write `font.inc` and `text.inc`.
 
-## 11. Input
+## 12. Input
 
 - **Game keys:** `GETKEYS` reads the ROM's last keyboard scan by column, so whole
   columns act alike. Fire is the column with SPACE, ENTER and 0; left has Z and O;
@@ -210,9 +240,9 @@ Without a Chroma81, `COLOURS` and `SETBANDS` do nothing.
 - **Claw movement:** `MOVECLAW` times auto-repeat with `FRAMES`, so it is the same at
   any game speed.
 
-## 12. Changing things
+## 13. Changing things
 
-- **Memory** is nearly full. Check the `free bytes` figure after every change.
+- **Memory** is full (5 bytes free). Check the `free bytes` figure after every change.
 - **Pace:** enemy speeds and intervals are in `SETUPLEVEL`. Shot speed is the
   `ADD A,20` in `UPDS1` together with the `SUB 20` in `COLLIDE`. The dive step is in
   `WARP`.
@@ -221,7 +251,7 @@ Without a Chroma81, `COLOURS` and `SETBANDS` do nothing.
   point inwards on some lanes.
 - **Testing:** test in an emulator at real (1×) speed.
 
-## 13. Routine index
+## 14. Routine index
 
 Routines in source order. The "Uses" (registers changed) column is in the source
 headers.
@@ -242,7 +272,7 @@ headers.
 | `NEWGAME` | Start a game with the current settings: seeds the random number generator from FRAMES, sets the start web, lives, score and the first extra-life threshold. NG2 (shared with the demo) clears the web bonus. Falls into NEXTLEVEL. |  |  |
 | `NEXTLEVEL` | Set up the current LEVEL (shape, difficulty, colours) and show the LEVEL nn screen. Falls into RESTART. |  |  |
 | `RESTART` | (Re)start play on the current web: clears the screen and colours, draws the web, empties the enemy and shot tables, puts the claw on the start lane, marks spines and the HUD for redrawing and resets the timers. Falls into GAMELOOP. Also used after losing a life. |  |  |
-| `GAMELOOP` | Main game loop, one pass per game update (at least 2 frames):   demo: any key or the DEMOT time ends the demo;   else H pauses (PAUSE) and Q quits (GAMEOVER);   INPUT, shots (UDS1), COLLIDE, enemies (UDE1), SPAWN, DRAWSPINES,   DRAWCLAW, COLOURS, BONUSCHK, DRAWHUD;   then death (DIED) or, when the web is empty, the dive (WARP),   web bonus (LVB) and the next level (LVN). |  |  |
+| `GAMELOOP` | Main game loop, one pass per game update (at least 2 frames): demo: any key or the DEMOT time ends the demo; else H pauses (PAUSE) and Q quits (GAMEOVER); INPUT, shots (UDS1), COLLIDE, enemies (UDE1), SPAWN, DRAWSPINES, DRAWCLAW, COLOURS, BONUSCHK, DRAWHUD; then death (DIED) or, when the web is empty, the dive (WARP), web bonus (LVB) and the next level (LVN). |  |  |
 | `DIED` | The claw was caught: explosion (BURST), enemies still on the web go back into the wave count, a life is lost (not in the demo), then RESTART or GAMEOVER. |  |  |
 | `GAMEOVER` | Game over (also Q to quit). In the demo this just returns to the title. Otherwise shows GAME OVER and the score, records a new high score, waits 4 seconds and returns to TITLE. |  |  |
 
@@ -256,28 +286,28 @@ headers.
 
 | Routine | What it does | In | Out |
 |---|---|---|---|
-| `SETTINGS` | Settings screen (S on the title). Lists settings 1-8 with their values; a new press of keys 1-8 steps that setting (NEXTSET) and redraws its value (DRAWVAL); S returns to the title. Key codes: 1-5 = 24-28, 8/7/6 = 34/35/36 (9 is ignored). |  |  |
-| `NEXTSET` | Advance setting B to its next value, wrapping from max back to min (limits in SETLIM), then apply the settings (APPLYSET). | B = setting number 0-7 |  |
+| `SETTINGS` | Settings screen (S on the title). Lists settings 1-9 with their values; a new press of keys 1-9 steps that setting (NEXTSET) and redraws its value (DRAWVAL); S returns to the title. Key codes: 1-5 = 24-28, 9/8/7/6 = 33/34/35/36. |  |  |
+| `NEXTSET` | Advance setting B to its next value, wrapping from max back to min (limits in SETLIM), then apply the settings (APPLYSET). | B = setting number 0-8 |  |
 | `APPLYSET` | Apply settings that act immediately: key repeat delay/rate from REPTAB, picture position (patches the JP at HRJP into the NOP run of the display routine) and the 50/60 Hz margin (MARGIN). |  |  |
-| `DRAWVAL` | Clear and redraw the value of setting B on the settings screen (right-hand column, row y = 30 + 15*B). Numeric settings (lives, start web, screen position) are printed as numbers, the rest as text from VALTABS. | B = setting number 0-7 |  |
+| `DRAWVAL` | Clear and redraw the value of setting B on the settings screen (right-hand column, row y = 30 + 15*B). Numeric settings (lives, start web, screen position) are printed as numbers, the rest as text from VALTABS. | B = setting number 0-8 |  |
 | `SPDSCALE` | Scale a speed by the Speed setting: HL = HL * (SET_SPD+2) / 4, i.e. 50%, 75%, 100%, 125% or 150%. | HL = speed (8.8) | HL = scaled speed |
 | `KEYCODE` | Decode the ROM's last keyboard scan (LAST_K) into a single key code = row*8 + column (rows: SHIFT-V=0 ... SPACE-B=7; columns 0-4 from the outside in). With several keys down it reports the lowest row and column. Used for menu keys and H/Q. |  | A = key code, or $FF if no key |
 
-### Level Set-Up
+### LEVEL SET-UP
 
 | Routine | What it does | In | Out |
 |---|---|---|---|
-| `SETUPLEVEL` | Set up LEVEL: builds the web (SETUPSHAPE) and works out the difficulty from the level number L (0 based):   enemy speed $0300 + 16L (max $0700), bullet speed $0700, both   scaled by the Speed setting; flip interval 32-2L (min 8);   spawn interval 22-2L (min 6); carrier chance (L-1)*10 (max 70);   enemy fire 2+L (max 16) scaled by the Enemy fire setting;   rim crawl interval 10-L/2 (min 4); wave size 8+L+2*(L/16)   (max 30) scaled by the Enemies setting; driller, roller and   sparker chances (PROB). Seeds RSEED from L so a level always   attacks the same way, gives 2 zaps, clears the spines and   picks the web colour for this 16-level cycle. |  |  |
+| `SETUPLEVEL` | Set up LEVEL: builds the web (SETUPSHAPE) and works out the difficulty from the level number L (0 based): enemy speed $0300 + 16L (max $0700), bullet speed $0700, both scaled by the Speed setting; flip interval 32-2L (min 8); spawn interval 22-2L (min 6); carrier chance (L-1)*10 (max 70); enemy fire 2+L (max 16) scaled by the Enemy fire setting; rim crawl interval 10-L/2 (min 4); wave size 8+L+2*(L/16) (max 30) scaled by the Enemies setting; driller, roller and sparker chances (PROB). Seeds RSEED from L so a level always attacks the same way, gives 2 zaps, clears the spines and picks the web colour for this 16-level cycle. |  |  |
 | `PROB` | Chance (out of 256) of a newer enemy type: 0 before its first level, then step per level after that, capped. | A = level, B = first level, C = step, D = cap | A = chance |
 | `LEVELINTRO` | The LEVEL nn screen between webs, with the web bonus earned by the last dive (then cleared) and DEMO in the demo. Shows for 60 frames. |  |  |
 | `CLEAROBJ` | Empty the enemy table and mark every player shot as unused and not drawn (drawn depth $FF). |  |  |
-| `SETUPSHAPE` | Build the web for shape A (0-15):   1. find its record in SHAPES (records are variable length);   2. read the flags (closed, mirrored), vanishing point and start      lane;   3. unpack the 17 rim points into the first row of PROJ,      rebuilding mirrored shapes (point j = mirror of point c-j,      x -> 256-x; point 16 = point 0 when c = 15);   4. project the rim towards the vanishing point at the 9 stored      depths 0,4..32 (DSCALE), in place, into PROJ. | A = shape number |  |
+| `SETUPSHAPE` | Build the web for shape A (0-15): 1. find its record in SHAPES (records are variable length); 2. read the flags (closed, mirrored), vanishing point and start lane; 3. unpack the 17 rim points into the first row of PROJ, rebuilding mirrored shapes (point j = mirror of point c-j, x -> 256-x; point 16 = point 0 when c = 15); 4. project the rim towards the vanishing point at the 9 stored depths 0,4..32 (DSCALE), in place, into PROJ. | A = shape number |  |
 | `PPUT` | Store A at (PPTR) and advance PPTR. | A = byte |  |
 | `PROJ1` | Project one coordinate towards the vanishing point: A = v + (c - v) * PS / 256. | C = rim coordinate, A = vanishing-point coordinate, (PS) = scale | A = projected coordinate |
 | `SCALEA` | A = round(A * (PS) / 256). | A | A |
 | `MUL8` | 8 x 8 bit unsigned multiply. | H, E | HL = H * E |
 
-### Geometry
+### GEOMETRY
 
 | Routine | What it does | In | Out |
 |---|---|---|---|
@@ -308,7 +338,7 @@ headers.
 | `PIXADDR` | Bitmap address and pixel mask of a point. Address = HSCR + y*32 + x/8. | D = x, E = y | HL = byte address, C = mask |
 | `CLS` | Clear the whole bitmap. |  |  |
 
-### Text
+### TEXT
 
 | Routine | What it does | In | Out |
 |---|---|---|---|
@@ -319,7 +349,7 @@ headers.
 | `PRDEC2` | Print A (0-99) as two digits. | A |  |
 | `BCDSTR` | Convert 3 BCD bytes (most significant first) to six ASCII digits in NUMBUF. | HL -> BCD | NUMBUF |
 
-### Hud
+### HUD
 
 | Routine | What it does | In | Out |
 |---|---|---|---|
@@ -330,7 +360,7 @@ headers.
 | `ADDSC` | Add a BCD amount to SCORE and flag the score for redrawing. | DE = BCD amount (e.g. $0150) |  |
 | `BONUSCHK` | Extra life every 20,000 points (NEXTBON holds the next threshold in BCD ten-thousands); at most 9 lives. |  |  |
 
-### Input
+### INPUT
 
 | Routine | What it does | In | Out |
 |---|---|---|---|
@@ -342,7 +372,7 @@ headers.
 | `NEXTLANE` | The lane next to A in direction C. Closed webs wrap round; open webs stop at the ends (A is returned unchanged). | A = lane, C = +1 or $FF | A = new lane |
 | `TOWARD` | Direction from lane A towards the claw: the shorter way round on closed webs. | A = lane | C = +1, $FF, or 0 if same lane |
 
-### Objects
+### OBJECTS
 
 | Routine | What it does | In | Out |
 |---|---|---|---|
@@ -391,7 +421,7 @@ headers.
 | `PAINTBOX` | Convert the pixel box to cells (never the score band, never past the last band), fill it with colour A and remember it in PAINTL (up to 9 boxes). | A = colour |  |
 | `FILLBOX` | Fill attribute cells BX0..BX1 x BY0..BY1 with colour A. | A = colour |  |
 
-### Effects
+### EFFECTS
 
 | Routine | What it does | In | Out |
 |---|---|---|---|
@@ -400,20 +430,30 @@ headers.
 | `WARP` | The dive after a web is cleared: the claw travels down its lane 12 depth units per update while the player can steer. Touching a spine (dive depth >= SPINE[lane]) explodes the claw. |  | carry = caught on a spine |
 | `DIVEDRAW` | Draw or erase (XOR) the claw at the dive depth. |  |  |
 
-### Timing, Random, Colour
+### TIMING, RANDOM, COLOUR
 
 | Routine | What it does | In | Out |
 |---|---|---|---|
 | `WAITF` | Wait until at least 2 frames have passed since the last call: one game update is never shorter than 2 frames (25 per second). |  |  |
-| `DELAYF` | Wait B frames. | B = frames |  |
-| `RND` | 16-bit xorshift random number generator (RSEED). |  | A = random byte |
-| `SETCOLTAB` | Set every 8-line band to the colours in a table. | HL -> one colour per band (NBANDS bytes) |  |
+| `DELAYF` | Wait B frames (stepping the sound effects every frame). | B = frames |  |
 
-### wrx.inc: WRX.INC
+### SOUND (AY chip, ZON X ports; off unless SET_SND = 1)
 
 | Routine | What it does | In | Out |
 |---|---|---|---|
-| `HR` | THE WRX DISPLAY ROUTINE. Entered from the ROM's NMI handler by JP (IX) at the end of the top margin. For each of the SCRH lines it loads I with the bitmap row's high byte and A with its low byte, then RETs into that band's line buffer (address popped from LTAB):   LD R,A / 32 x NOP / JP (IX) executed at +$8000, so the ULA fetches the row's 32 bytes from I*256+R while the CPU sees NOPs. Every line takes exactly 207 T-states. HRJP jumps into a run of NOPs to set the picture position. At the end it restores SP, lets the ROM run the bottom margin (CALL $0292, which sets IX = HRNEXT) and returns to the program. |  |  |
+| `SFX` | Start sound effect A (FX_ numbers) on its voice, replacing whatever that voice was playing. Does nothing when sound is off. | A = effect number |  |
+| `SNDSTEP` | Advance both voices by the frames passed since the last call (at most 15) and write them to the AY. Returns at once when sound is off. |  |  |
+| `VSTEP` | One frame of a voice: if it is playing, count down its frames and add the sweep to its pitch. | HL -> voice (pitch, sweep, frames left) |  |
+| `AYVOL` | Write volume min(15, 2 * frames left) to AY register C. | A = frames left, C = register |  |
+| `AYW` | Write E to AY register A on both ZON X port pairs. | A = register, E = value |  |
+| `RND` | 16-bit xorshift random number generator (RSEED). |  | A = random byte |
+| `SETCOLTAB` | Set every 8-line band to the colours in a table. | HL -> one colour per band (NBANDS bytes) |  |
+
+### Start-up
+
+| Routine | What it does | In | Out |
+|---|---|---|---|
+| `HR` | THE WRX DISPLAY ROUTINE. Entered from the ROM's NMI handler by JP (IX) at the end of the top margin. For each of the SCRH lines it loads I with the bitmap row's high byte and A with its low byte, then RETs into that band's line buffer (address popped from LTAB): LD R,A / 32 x NOP / JP (IX) executed at +$8000, so the ULA fetches the row's 32 bytes from I*256+R while the CPU sees NOPs. Every line takes exactly 207 T-states. HRJP jumps into a run of NOPs to set the picture position. At the end it restores SP, lets the ROM run the bottom margin (CALL $0292, which sets IX = HRNEXT) and returns to the program. |  |  |
 | `HRNEXT` | Entered by JP (IX) after the bottom margin: runs the ROM's VSYNC, FRAMES and keyboard code (CALL $0220), points IX back at HR and returns to the program. |  |  |
 | `WRXINIT` | Detect a Chroma81 (port $7FEF bit 5 = 0) and if present switch it to attribute colour mode with a black border. Build the NBANDS line buffers (NOP bytes $00 with Chroma81, $80 = inverse video without, for white on black) and the line table LTAB, then set every band to white. |  |  |
 | `SETALL` | Set every band to ink colour A (paper black). | A = colour |  |

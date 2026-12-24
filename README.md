@@ -4,13 +4,14 @@
 
 An original vector tube shooter for the Sinclair ZX81, written entirely in Z80 machine code.
 It uses WRX true hi-res graphics (256 × 176) and Chroma81 colour when one is present.
-There is no sound.
+Sound effects play on an AY sound interface (ZON X-81, ZON X, ZXpand+, MrX, SD81 Booster,
+OpenSpand) once you turn them on in the settings.
 
 | Web 13 (Chroma81) | Web 1 (mono) |
 |---|---|
 | ![Web 13 in colour](screenshots/level13_chroma81.png) | ![Web 1 in mono](screenshots/level01_mono.png) |
 
-`zempest.p` is the game (about 8.9 KB). Load it like any other `.P` file and it runs by itself.
+`zempest.p` is the game (about 9 KB). Load it like any other `.P` file and it runs by itself.
 
 The BASIC listing is:
 
@@ -25,6 +26,9 @@ The BASIC listing is:
 - **Chroma81 (optional).** It is detected automatically and gives coloured vectors on a
   black background. Without one, the game draws white vectors on black, but the
   border stays the ZX81's usual white.
+- **Sound (optional).** Any AY sound interface on the ZON X ports: ZON X-81, ZON X,
+  ZXpand+, MrX, SD81 Booster or OpenSpand. Sound is **off** by default; turn it on with
+  setting 9.
 - **Emulators.** Turn on WRX and 16K RAM. In EightyOne, select "WRX" under hi-res. In
   ZEsarUX, use `--wrx`.
 
@@ -101,7 +105,7 @@ magenta and white.
 
 ## Settings
 
-Press **S** on the title screen. Keys **1**–**8** step through the values; **S** returns
+Press **S** on the title screen. Keys **1**–**9** step through the values; **S** returns
 to the title. Settings stay in place until the game is reloaded.
 
 | Key | Setting | Values (default in bold) |
@@ -114,6 +118,21 @@ to the title. Settings stay in place until the game is reloaded.
 | 6 | Key repeat | SLOW, **NORMAL**, FAST: the pause and rate when Z or X is held |
 | 7 | Screen pos | 00–14 (**06**): moves the picture left or right, 8 pixels per step, for TVs and machines where it sits off-centre |
 | 8 | TV | **50HZ**, 60HZ: picture timing. Use 60HZ for US / NTSC machines such as the TS1000 |
+| 9 | Sound | **OFF**, ON: sound effects on an AY sound interface (see below) |
+
+## Sound
+
+With setting 9 on, the game plays short sound effects: shots, hits, the zapper, extra
+lives, the dive and the claw's explosion. They also play in the demo.
+
+Every sound register is written to both standard ZON X port pairs, $CF/$0F and
+$DF/$1F, so one setting covers the ZON X-81, ZON X, ZXpand+, MrX, SD81 Booster
+(its ZON X-compatible AY) and OpenSpand. Machines with two AY chips play the same
+sound on both.
+
+With sound **off** (the default) the game writes nothing to any port and plays exactly as
+before: in testing, the update rate was the same as the version without sound. With
+sound on it was within about 1%.
 
 ## Technical notes
 
@@ -147,14 +166,14 @@ keyboard work about 12%. The game logic runs at about 13 updates per second unde
 heavy fire, and faster when less is happening. Movement per update is tuned for
 that rate, so the game plays at a good pace on a real-speed (1×) machine or emulator.
 
-**Memory (16K, entirely used).**
+**Memory (16K, entirely used: 5 bytes are free).**
 
 | Address | Contents |
 |---|---|
 | $403C–$407C | Small tables, in the printer buffer and calculator memory (unused by the game) |
-| $4082–$62E0 | Code and data, in the REM line |
+| $4082–$6325 | Code and data, in the REM line |
 | after the code | Projection table (306 bytes) |
-| $6440 | Bitmap: 176 rows × 32 bytes |
+| $6460 | Bitmap: 176 rows × 32 bytes |
 | above that | 22 line buffers, the line table, work areas, the stack |
 
 ## Building
@@ -179,8 +198,10 @@ Debug defines:
 
 ## Testing status
 
-All testing was done in the ZEsarUX emulator, with and without Chroma81. It has also
-been played in EightyOne, but not on real hardware.
+All testing was done in the ZEsarUX emulator, with and without Chroma81, including its
+ZON X sound emulation. It has also been played in EightyOne, but not on real hardware.
+Sound has not yet been tried on a real AY interface; the Chroma81 together with a ZON X is
+the main combination to check.
 
 - **Real hardware:** if the picture sits off-centre, use setting 7. On a 60 Hz machine,
   use setting 8.

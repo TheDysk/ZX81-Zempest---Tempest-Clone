@@ -53,7 +53,7 @@ MEMBOT  EQU $405D
 ; LANEPT: for each across position 0-8: base point, target point, shift
 ; (points: 0 = left edge, 1 = lane centre, 2 = right edge)
 FTAB:   DB 0,0,0, 0,1,2, 0,1,1, 1,0,2, 1,1,0, 1,2,2, 1,2,1, 2,1,2, 2,2,0
-; settings 1-8: lowest and highest value (the ninth pair is no longer used)
+; settings 1-9: lowest and highest value
 SETLIM: DB 0,4, 0,2, 1,9, 0,15, 0,3, 0,2, 0,14, 0,1, 0,1
 ; points (BCD) for enemy types 1-6
 SCORETAB: DW $0150,$0100,$0000,$0050,$0250,$0200
